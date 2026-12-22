@@ -209,7 +209,8 @@ class TravelTest(unittest.TestCase):
     def testDeathOnRouteRestartsAtHell(self):
         self.io.here = ("地府", None)
         self.role["revive"] = True
-        def travel():
+        def travel(origin):
+            self.assertEqual(origin, "地府")
             self.assertEqual(self.io.here[0], "地府")
             self.io.here = ("雪原", (2, 3))
             self.task.leftHell = True
@@ -223,6 +224,13 @@ class TravelTest(unittest.TestCase):
         self.task.cycle()
         self.assertEqual(self.task.goToMap.call_count, 2)
         self.assertEqual(self.io.keys, [self.key])
+
+    def testWaitForManualReviveBeforeStarting(self):
+        self.io.dead = True
+        self.task.cycle()
+        self.assertTrue(self.io.dead)
+        self.assertEqual(self.io.keys, [])
+        self.assertFalse(self.task.completed)
 
     def testReviveDisabledStopsActions(self):
         self.io.dead = True

@@ -148,14 +148,15 @@ class RoleTest(unittest.TestCase):
 
 class Replay:
     """预录步骤代替游戏。只在模拟点击正确目标后切换到下一帧。"""
-    def __init__(self, scene):
+    def __init__(self, scene, origin="大理"):
         self.scene = scene
+        self.origin = origin
         self.index = 0
         self.actions = []
         self.coords = []
         self.foreground = False
         self.mounted = False
-        self.steps = ["寻路", "孟婆", "大理选项", "大理", scene, "确定", "寻路", "坐标栏", "终点"]
+        self.steps = ["寻路", "孟婆", "大理选项", origin, scene, "确定", "寻路", "坐标栏", "终点"]
         self.box = Box(10, 10, 30, 22)
         self.mapName = scene
         self.form = Panel(self.box, Box(45, 10, 30, 22), Box(80, 10, 40, 22))
@@ -177,8 +178,8 @@ class Replay:
         if self.index < 3:
             return "地府", None
         if self.index < 6:
-            return "大理", None
-        return self.scene, (107, 109) if self.index == 8 else None
+            return self.origin, (99, 107)
+        return self.scene, (107, 109) if self.index == 8 else (12, 34)
 
     def locate(self, name, *args):
         return self.box if self.steps[self.index] == name else None
@@ -237,12 +238,62 @@ class Replay:
 
 
 class FlowTest(unittest.TestCase):
-    def testNonRouteMonitor(self):
-        for scene in ("洛阳", "光明殿", "大理寺", "地府入口"):
-            io = Replay(scene)
-            io.position = lambda: (scene, (99, 107))
+    def testStartFromOtherMaps(self):
+        for origin in ("苏州", "洛阳", "大理", "光明殿", "大理寺", "地府入口", "苗人洞"):
+            with self.subTest(origin=origin):
+                role = newRole()
+                io = Replay("雪原", origin)
+                io.index = 3
+                ReturnTask(role, io).cycle()
+                self.assertEqual(io.actions, [role["actions"]["dismount"]["key"], "M"])
+                self.assertEqual(io.coords, [107, 109])
+                self.assertEqual(io.index, 8)
+
+    def testStartInTargetMapThenChangeMap(self):
+        role = newRole()
+        role["scene"] = "苗人洞"
+        io = Replay("苗人洞", "苏州")
+        io.index = 6
+        task = ReturnTask(role, io)
+        task.cycle()
+        self.assertEqual(io.coords, [107, 109])
+        self.assertEqual(io.actions, [])
+        io.index = 6  # 到点后在本图走动，不重复寻路
+        task.cycle()
+        self.assertEqual(io.index, 6)
+        io.index = 3  # 离开目标地图，重新回点
+        io.coords.clear()
+        task.cycle()
+        self.assertIn("M", io.actions)
+        self.assertEqual(io.index, 8)
+
+    def testStartAtDestination(self):
+        role = newRole()
+        role["actions"]["battle"] = {"enabled": True, "key": "F3"}
+        io = Replay("雪原")
+        io.index = 8
+        task = ReturnTask(role, io)
+        task.cycle()
+        task.cycle()
+        self.assertEqual(io.coords, [])
+        self.assertEqual(io.actions, ["F3"])
+
+    def testSingleMisreadAfterArrival(self):
+        io = Replay("雪原")
+        io.index = 8
+        task = ReturnTask(newRole(), io)
+        task.cycle()
+        io.position = Mock(side_effect=[("苏州", (10, 20)), ("雪原", (15, 28))])
+        task.cycle()
+        self.assertTrue(task.completed)
+        self.assertEqual(io.actions, [])
+
+    def testUnknownOriginBlocksInput(self):
+        io = Replay("雪原")
+        io.position = lambda: (None, None)
+        with self.assertRaisesRegex(Uncertain, "地图名无法确认"):
             ReturnTask(newRole(), io).cycle()
-            self.assertEqual((io.actions, io.index), ([], 0))
+        self.assertEqual((io.actions, io.index), ([], 0))
 
     def testNoToggleOrScrollWhenNpcIsMissing(self):
         io = Replay("雪原")

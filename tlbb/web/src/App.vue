@@ -140,7 +140,7 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
       <section class="hero" :class="{cave:role.scene==='苗人洞'}">
         <p>{{role.name}}　/　回点目标</p>
         <h1>{{role.scene}} <span>({{role.x}}, {{role.y}})</span></h1>
-        <div class="step" aria-live="polite">{{state?.step || '选择游戏窗口，配置本次回点任务'}}</div>
+        <div class="step" aria-live="polite">{{state?.step || '选择游戏窗口后，点击“开始回点”即可从当前场景出发'}}</div>
       </section>
       <div class="flex items-center gap-2 mt-4 mb-4">
         <select class="flex-1 min-w-0" aria-label="游戏窗口" v-model="bindings[selected]" :disabled="locked || busy">

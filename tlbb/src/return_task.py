@@ -20,6 +20,7 @@ class ReturnTask:
         self.scene = role["scene"]
         self.target = (role["x"], role["y"])
         self.inTrip = False
+        self.completed = False
         self.leftHell = False
         self.riding = None
         self.nextDeathCheck = 0
@@ -94,18 +95,21 @@ class ReturnTask:
         self.transition("打开寻路面板", entry,
                         lambda v: v.position()[0] == scene and v.panel())
 
-    def goToMap(self):
-        io = self.io
-        scene = self.scene
+    def leaveHell(self):
         self.openPanel("地府")
         self.transition("寻找孟婆", lambda v: v.position()[0] == "地府" and v.npc(),
                         lambda v: v.dali(), 16, double=True)
         self.transition("前往大理", lambda v: v.position()[0] == "地府" and v.dali(),
                         lambda v: v.position()[0] == "大理", 16)
-        self.leftHell = True
-        self.changeMount(True, "大理")
-        self.worldRoute("大理")
-        io.report("等待进入" + scene)
+
+    def goToMap(self, origin):
+        if origin == "地府":
+            self.leaveHell()
+            origin = "大理"
+            self.leftHell = True
+        self.changeMount(True, origin)
+        self.worldRoute(origin)
+        self.io.report("等待进入" + self.scene)
         self.watchTravel(world=True)
 
     def worldRoute(self, origin, stoppedAt=None):
@@ -331,35 +335,52 @@ class ReturnTask:
 
     def cycle(self):
         io = self.io
-        for restart in range(3):
+        for _ in range(3):
             io.foreground = False
-            self.leftHell = False
             self.riding = None
             view = self.see()
-            if self.role["revive"] and view.revive():
+            if view.revive():
+                self.completed = False
+                if not self.role["revive"]:
+                    io.report("未开启死亡后立即起身，等待手动起身")
+                    return
                 self.transition("死亡后起身", lambda v: v.revive(),
                                 lambda v: v.position()[0] == "地府" and not v.revive(), 8)
                 view = self.see()
-            scene, _ = view.position()
+            scene, xy = view.position()
             if not scene:
                 io.report("地图未确认，扩大搜索后重新取帧")
                 view = self.see()
-                scene, _ = view.position()
+                scene, xy = view.position()
                 if not scene:
                     raise Uncertain("右上角地图名无法确认，请检查窗口遮挡或界面缩放")
-            if scene != "地府":
-                if restart:
-                    raise Uncertain("途中死亡后未确认回到地府，取消原路线")
-                io.report("监测中 · " + (view.mapName or scene))
-                return
+            # 到点后允许在本图内战斗走动。换图或重新启动任务时才再次回点。
+            if self.completed:
+                if scene == self.scene:
+                    io.report("监测中 · " + (view.mapName or scene))
+                    return
+                io.wait(0.55)
+                if self.see().position()[0] != scene:
+                    io.report("未连续确认换图，继续监测")
+                    return
+            self.completed = False
+            self.leftHell = scene != "地府"
             self.inTrip = True
             try:
-                self.goToMap()
-                self.navigate()
+                io.report(f"从{view.mapName or scene}回点至{self.scene} {self.target}")
+                if scene != self.scene:
+                    self.goToMap(scene)
+                    scene, xy = self.see().position()
+                if (scene, xy) == (self.scene, self.target):
+                    io.report("已在目标坐标，复核位置")
+                    self.verifyArrival()
+                else:
+                    self.navigate()
                 self.finish()
+                self.completed = True
                 return
             except RestartRoute as exc:
-                io.report(f"{exc}，停止当前操作并重新检查地府")
+                io.report(f"{exc}，停止当前操作并重新检查当前位置")
             finally:
                 self.inTrip = False
         raise Uncertain("回点途中连续死亡或返回地府，已暂停该角色")
