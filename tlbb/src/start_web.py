@@ -1,0 +1,80 @@
+"""豆子助手独立桌面版。"""
+import ctypes
+import sys
+import time
+import traceback
+from pathlib import Path
+
+from game_param import getWebConfigDir, getWebIndex
+
+
+def checkRuntime():
+    import winreg
+    key = r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(root, key, 0, winreg.KEY_READ | winreg.KEY_WOW64_32KEY) as handle:
+                if winreg.QueryValueEx(handle, "pv")[0] not in ("", "0.0.0.0"):
+                    return
+        except OSError:
+            continue
+    raise RuntimeError("未检测到 Microsoft Edge WebView2 运行时，请安装后重新启动。")
+
+
+def main():
+    from window_capture import enableDpi
+    enableDpi()
+    from desktop_api import DesktopApi
+    import webview
+    index = Path(getWebIndex())
+    if not index.is_file():
+        raise RuntimeError("缺少前端资源，请先在 tlbb/web 执行 pnpm build。")
+    checkRuntime()
+    checking = "--self-check" in sys.argv
+    if checking:
+        import cv2
+        from return_vision import kOcr, kTemplates, template
+        from windows_capture import WindowsCapture
+        for path in kTemplates.values():
+            template(path)
+        if not kOcr(cv2.resize(template(kTemplates["雪原"]), None, fx=4, fy=4)):
+            raise RuntimeError("OCR 模型检查失败")
+    api = DesktopApi()
+    window = webview.create_window("豆子助手 · 自动回点", url=str(index), js_api=api,
+                                   width=1080, height=780, min_size=(800, 620),
+                                   background_color="#F5F7F6", hidden=checking)
+    window.events.closing += api._close
+    ready = False
+
+    def checkPage():
+        nonlocal ready
+        try:
+            for _ in range(30):
+                if window.evaluate_js("!!document.querySelector('.person')"):
+                    ready = True
+                    break
+                time.sleep(0.4)
+        finally:
+            window.destroy()
+
+    try:
+        webview.start(checkPage if checking else None, gui="edgechromium")
+        if checking and not ready:
+            raise RuntimeError("桌面界面未能加载角色列表")
+    finally:
+        api._close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        if sys.stderr:
+            print(exc, file=sys.stderr)
+        if "--self-check" in sys.argv:
+            path = Path(getWebConfigDir())
+            path.mkdir(exist_ok=True, parents=True)
+            (path / "self-check-error.log").write_text(traceback.format_exc(), encoding="utf-8")
+            sys.exit(1)
+        ctypes.windll.user32.MessageBoxW(0, str(exc), "豆子助手启动失败", 0x10)
+        sys.exit(1)

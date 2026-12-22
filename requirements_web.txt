@@ -1,0 +1,11 @@
+# 独立桌面版，建议使用 64 位 Python 3.12
+pywebview>=6.0,<7
+pywin32>=308
+PyYAML>=6.0
+numpy>=1.26,<3
+opencv-python>=4.10,<5
+Pillow>=10
+rapidocr-onnxruntime==1.4.4
+onnxruntime>=1.20,<2
+windows-capture==2.0.1
+pyinstaller>=6.12,<7

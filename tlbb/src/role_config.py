@@ -1,0 +1,88 @@
+"""每个角色一个可序列化配置；窗口句柄和任务进度只留在内存中。"""
+import os
+import uuid
+from pathlib import Path
+
+import yaml
+
+from game_param import getWebConfigDir, kDefaultKey
+
+kActions = ("dismount", "summon", "battle")
+kKeys = [f"F{i}" for i in range(1, 13)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+kMaps = ("雪原", "苗人洞")
+
+
+def newRole(name="角色 1"):
+    # 旧版 F7 的含义不唯一，不能默认开启召宠或开战。
+    horse = kDefaultKey.horse.upper()
+    summon = kDefaultKey.pet_attack.upper()
+    return {
+        "id": uuid.uuid4().hex, "name": name, "scene": "雪原",
+        "x": 107, "y": 109, "interval": 20, "revive": False,
+        "actions": {
+            "dismount": {"enabled": False, "key": horse if horse in kKeys else "F10"},
+            "summon": {"enabled": False, "key": summon if summon in kKeys else "F5"},
+            "battle": {"enabled": False, "key": "L"},
+        },
+    }
+
+
+def validateRole(data):
+    if not isinstance(data, dict):
+        raise ValueError("角色档案格式错误")
+    name = data.get("name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 24:
+        raise ValueError("请输入 1 至 24 个字符的角色名")
+    role = {"name": name.strip(), "id": uuid.UUID(hex=data["id"]).hex}
+    if data.get("scene") not in kMaps or type(data.get("revive")) is not bool:
+        raise ValueError("场景或起身选项无效")
+    role.update(scene=data["scene"], revive=data["revive"])
+    for key, low, high in (("x", 0, 999), ("y", 0, 999), ("interval", 1, 3600)):
+        value = data.get(key)
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{key} 必须是 {low} 到 {high} 之间的整数")
+        role[key] = value
+    role["actions"] = {}
+    for action in kActions:
+        item = data["actions"][action]
+        if item["key"] not in kKeys or type(item["enabled"]) is not bool:
+            raise ValueError("请检查到点按键，仅支持 F1–F12、字母或数字")
+        role["actions"][action] = dict(key=item["key"], enabled=item["enabled"])
+    return role
+
+
+class RoleStore:
+    def __init__(self, folder=None):
+        self.path = Path(folder or getWebConfigDir()) / "roles.yaml"
+        self.roles = {}
+        if self.path.exists():
+            with self.path.open(encoding="utf-8") as f:
+                rows = yaml.safe_load(f)
+            if not isinstance(rows, list):
+                raise ValueError("角色配置文件损坏，已停止加载以保留原文件")
+            for row in rows:
+                role = validateRole(row)
+                if role["id"] in self.roles:
+                    raise ValueError("档案中有重复的角色编号")
+                self.roles[role["id"]] = role
+        if not self.roles:
+            role = newRole()
+            self.roles[role["id"]] = role
+
+    def save(self, data):
+        role = validateRole(data)
+        self.write({**self.roles, role["id"]: role})
+        return role
+
+    def remove(self, roleId):
+        if len(self.roles) <= 1:
+            raise ValueError("至少保留一个角色")
+        self.write({key: row for key, row in self.roles.items() if key != roleId})
+
+    def write(self, rows):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.path.with_suffix(".tmp")
+        temp.write_text(yaml.safe_dump(list(rows.values()), allow_unicode=True, sort_keys=False),
+                        encoding="utf-8")
+        os.replace(temp, self.path)
+        self.roles = rows

@@ -1,0 +1,138 @@
+"""限定到单个已绑定窗口的输入与可取消等待。"""
+import time
+from contextlib import contextmanager
+
+import win32api
+import win32con
+import win32gui
+
+from keyboard_simulator import KeyboardSimulator
+from return_vision import ReturnVision, Uncertain
+from window_capture import WindowCapture
+
+
+class Stopped(Exception):
+    pass
+
+
+class GameIO:
+    def __init__(self, hwnd, pid, stop, report, mutex):
+        self.hwnd = hwnd
+        self.stop = stop
+        self.report = report
+        self.mutex = mutex
+        self.camera = WindowCapture(hwnd, pid)
+        self.keyboard = KeyboardSimulator()
+        self.shot = None
+        self.foreground = False
+
+    def wait(self, seconds=0):
+        if self.stop.wait(seconds):
+            raise Stopped()
+
+    @contextmanager
+    def exclusive(self):
+        self.wait()
+        if not self.mutex.acquire(blocking=False):
+            self.report("等待其他角色完成输入")
+            while not self.mutex.acquire(timeout=0.1):
+                self.wait()
+        try:
+            self.wait()
+            yield
+        finally:
+            self.mutex.release()
+
+    def activate(self):
+        self.wait()
+        self.camera.bounds()
+        if win32gui.GetForegroundWindow() != self.hwnd:
+            self.report("后台无法确认，尝试切至前台")
+            try:
+                win32gui.SetForegroundWindow(self.hwnd)
+            except win32gui.error:
+                pass
+            self.wait(0.32)
+        if win32gui.GetForegroundWindow() != self.hwnd:
+            raise Uncertain("无法切换前台，请手动激活游戏再试")
+
+    def see(self, front=False):
+        self.wait()
+        if front:
+            self.activate()
+            self.foreground = True
+        self.shot = self.camera.take()
+        if self.shot is None:
+            with self.exclusive():
+                self.activate()
+                self.foreground = True
+                self.shot = self.camera.take()
+            if self.shot is None:
+                raise Uncertain(f"{self.camera.reason or '窗口画面不可用'}，请还原窗口并检查遮挡")
+        self.wait()
+        return ReturnVision(self.shot.image)
+
+    def check(self):
+        self.wait()
+        if self.shot is None or self.camera.bounds() != self.shot.bounds:
+            raise Uncertain("窗口位置、尺寸或缩放发生变化，请重新定位")
+        if time.monotonic() - self.shot.stamp > 8:
+            raise Uncertain("识别画面已过期，请重试")
+        if self.foreground and win32gui.GetForegroundWindow() != self.hwnd:
+            raise Uncertain("操作中前台窗口发生变化")
+
+    def key(self, key):
+        self.check()
+        if not self.keyboard.pressKey(key, self.hwnd):
+            raise Uncertain("无法发送按键 " + key)
+
+    def click(self, point, double=False):
+        self.check()
+        x, y = point
+        bounds = self.shot.bounds
+        if not (0 <= x < bounds.width and 0 <= y < bounds.height):
+            raise Uncertain("目标不在游戏客户区内")
+        if not self.foreground:
+            pos = win32api.MAKELONG(x, y)
+            events = [win32con.WM_LBUTTONDOWN]
+            if double:
+                events.append(win32con.WM_LBUTTONDBLCLK)
+            for event in events:
+                self.check()
+                win32api.PostMessage(self.hwnd, event, win32con.MK_LBUTTON, pos)
+                try:
+                    self.wait(0.06)
+                finally:
+                    win32api.PostMessage(self.hwnd, win32con.WM_LBUTTONUP, 0, pos)
+                self.wait(0.08)
+            return
+        # 只点击已核实归属的目标，禁止先盲点标题栏。
+        screen = (bounds.x+x, bounds.y+y)
+        for _ in range(2 if double else 1):
+            self.check()
+            if win32gui.GetAncestor(win32gui.WindowFromPoint(screen), 2) != self.hwnd:
+                raise Uncertain("目标被其他窗口遮挡")
+            win32api.SetCursorPos(screen)
+            self.check()
+            if win32api.GetCursorPos() != screen:
+                raise Uncertain("鼠标已移动")
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            try:
+                self.wait(0.055)
+            finally:
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            self.wait(0.09)
+
+    def number(self, point, value):
+        self.click(point)
+        self.wait(0.1)
+        self.key("END")
+        for _ in range(3):
+            self.key("BACKSPACE")
+        for digit in str(value):
+            self.check()
+            if not self.keyboard.typeChar(digit, self.hwnd):
+                raise Uncertain("坐标输入失败")
+
+    def close(self):
+        self.camera.close()

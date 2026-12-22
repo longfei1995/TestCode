@@ -32,6 +32,15 @@ else:
 
 kPicDir = os.path.join(kResDir, "img_src")
 
+def getWebConfigDir():
+    """新版将可写档案与只读发布资源分开。"""
+    return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "DouziAssistant")
+
+def getWebIndex():
+    if getattr(sys, "frozen", False):
+        return os.path.join(kResDir, "web", "index.html")
+    return os.path.normpath(os.path.join(kBaseDir, "..", "web", "dist", "index.html"))
+
 @dataclass(frozen=True)
 class Point:
     x: int = 0

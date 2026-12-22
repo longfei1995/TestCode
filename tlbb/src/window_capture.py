@@ -1,0 +1,161 @@
+"""Windows 窗口身份、客户区几何与单窗口采集。采集本身不切换前台。"""
+import ctypes
+import os
+import threading
+import time
+from ctypes import wintypes
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+import win32gui
+import win32process
+from PIL import ImageGrab
+
+from return_vision import Uncertain
+from window_manager import WindowManager
+
+
+def enableDpi():
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+
+
+def listWindows():
+    items = []
+    for hwnd, title in WindowManager().getAllWindows():
+        try:
+            pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+            if pid == os.getpid():
+                continue
+            _, _, width, height = win32gui.GetClientRect(hwnd)
+            if width < 480 or height < 320:
+                continue
+            items.append(dict(hwnd=hwnd, pid=pid, title=title[:100], width=width, height=height))
+        except win32gui.error:
+            continue
+    return sorted(items, key=lambda w: "天龙" not in w["title"])
+
+
+@dataclass(frozen=True)
+class Geometry:
+    x: int
+    y: int
+    width: int
+    height: int
+    dpi: int
+
+
+def geometry(hwnd, pid):
+    if not win32gui.IsWindow(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
+        raise Uncertain("绑定窗口已关闭，请重新绑定")
+    if win32gui.IsIconic(hwnd) or not win32gui.IsWindowVisible(hwnd):
+        raise Uncertain("窗口已最小化或隐藏，请先还原")
+    _, _, w, h = win32gui.GetClientRect(hwnd)
+    if w < 480 or h < 320:
+        raise Uncertain("游戏窗口过小")
+    return Geometry(*win32gui.ClientToScreen(hwnd, (0, 0)), w, h,
+                    ctypes.windll.user32.GetDpiForWindow(wintypes.HWND(hwnd)))
+
+
+def clientCrop(hwnd, bounds, pixels):
+    h, w = pixels.shape[:2]
+    if (bounds.width, bounds.height) == (w, h):
+        return pixels
+    frame = wintypes.RECT()
+    # WGC 画面可能含标题栏，不能将外框原点当作客户区原点。
+    rects = [win32gui.GetWindowRect(hwnd)]
+    if ctypes.windll.dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), 9, ctypes.byref(frame),
+                                                 ctypes.sizeof(frame)) == 0:
+        rects.append((frame.left, frame.top, frame.right, frame.bottom))
+    for left, top, right, bottom in rects:
+        if (right-left, bottom-top) != (w, h):
+            continue
+        x, y = bounds.x-left, bounds.y-top
+        if x >= 0 and y >= 0 and x+bounds.width <= w and y+bounds.height <= h:
+            return pixels[y:y+bounds.height, x:x+bounds.width]
+    return None
+
+
+@dataclass
+class Shot:
+    image: np.ndarray
+    bounds: Geometry
+    source: str
+    stamp: float
+
+
+class WindowCapture:
+    def __init__(self, hwnd, pid):
+        self.hwnd = hwnd
+        self.pid = pid
+        self.control = None
+        self.fresh = threading.Event()
+        self.request = threading.Event()
+        self.frame = None
+        self.started = False
+        self.lastTime = None
+        self.reason = ""
+
+    def bounds(self):
+        return geometry(self.hwnd, self.pid)
+
+    def _start(self):
+        self.started = True
+        from windows_capture import WindowsCapture
+        capture = WindowsCapture(cursor_capture=False, window_hwnd=self.hwnd)
+
+        @capture.event
+        def on_frame_arrived(frame, capture_control):
+            if self.request.is_set() and frame.timespan != self.lastTime:
+                self.request.clear()
+                self.lastTime = frame.timespan
+                self.frame = frame.frame_buffer[:, :, :3].copy()
+                self.fresh.set()
+
+        @capture.event
+        def on_closed():
+            self.frame = None
+            self.fresh.set()
+
+        self.control = capture.start_free_threaded()
+
+    def take(self):
+        bounds = self.bounds()
+        if not self.started:
+            try:
+                self._start()
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                self.reason = str(exc)
+                self.control = None
+        if self.control is not None:
+            # 新建或缩放窗口时首帧可能只有标题栏，短暂等待下一帧。
+            deadline = time.monotonic() + 1.2
+            while time.monotonic() < deadline:
+                self.fresh.clear()
+                self.request.set()
+                if not self.fresh.wait(max(0, deadline - time.monotonic())) or self.frame is None:
+                    self.reason = "等待新画面超时"
+                    break
+                crop = clientCrop(self.hwnd, bounds, self.frame)
+                if bounds != self.bounds():
+                    raise Uncertain("捕获期间窗口尺寸或位置变化，请重新定位")
+                if crop is not None and crop[4:-4:4, 4:-4:4].std() > 2:
+                    self.reason = ""
+                    return Shot(crop, bounds, "窗口捕获", time.monotonic())
+                self.reason = f"画面尺寸或内容无效：{self.frame.shape[:2]} / {bounds.width}×{bounds.height}"
+        # 桌面截图仅限已在前台的完整可见客户区。
+        if win32gui.GetForegroundWindow() != self.hwnd:
+            return None
+        x, y, w, h = bounds.x, bounds.y, bounds.width, bounds.height
+        for point in ((x+1, y+1), (x+w-2, y+1), (x+1, y+h-2), (x+w-2, y+h-2), (x+w//2, y+h//2)):
+            if win32gui.GetAncestor(win32gui.WindowFromPoint(point), 2) != self.hwnd:
+                return None
+        rgb = np.asarray(ImageGrab.grab(bbox=(x, y, x+w, y+h), all_screens=True))
+        if self.bounds() != bounds or win32gui.GetForegroundWindow() != self.hwnd or rgb.std() < 2:
+            return None
+        return Shot(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), bounds, "前台截图", time.monotonic())
+
+    def close(self):
+        if self.control:
+            self.control.stop()
+            self.control = None

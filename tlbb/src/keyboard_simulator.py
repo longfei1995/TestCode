@@ -28,7 +28,7 @@ class KeyboardSimulator:
         # 特殊键
         'SPACE': 0x20, 'ENTER': 0x0D, 'TAB': 0x09, 'ESC': 0x1B, 'BACKSPACE': 0x08,
         'DELETE': 0x2E, 'INSERT': 0x2D, 'HOME': 0x24, 'END': 0x23,
-        'PAGEUP': 0x21, 'PAGEDOWN': 0x22,
+        'PAGEUP': 0x21, 'PAGEDOWN': 0x22, 'END': 0x23,
         
         # 方向键
         'LEFT': 0x25, 'UP': 0x26, 'RIGHT': 0x27, 'DOWN': 0x28,

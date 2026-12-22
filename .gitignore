@@ -13,6 +13,11 @@ dist/
 __pycache__/
 scripts/tlbb/pics/
 pics/
+.venv-web/
+.build-tools/
+node_modules/
+*.tsbuildinfo
+tlbb/web/.vite/
 
 # file
 *.pdf
