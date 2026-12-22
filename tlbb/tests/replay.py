@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from return_vision import ReturnVision, kDialog, kWhole, Uncertain
+from return_vision import ReturnVision, Uncertain
 
 
 def recognize(path):
@@ -17,20 +17,24 @@ def recognize(path):
     if image is None:
         raise ValueError("无法解码图片")
     view = ReturnVision(image)
-    scene, pos = view.position()
-    result = dict(地图=scene, 坐标=pos, 尺寸=list(image.shape[1::-1]))
+    _, pos = view.position()
+    mount = {True: "骑乘", False: "步行", None: "未确认"}[view.mountState()]
+    result = dict(地图=view.mapName, 坐标=pos, 坐骑=mount, 尺寸=list(image.shape[1::-1]))
+    panel = view.panel()
+    if panel:
+        result["坐标栏"] = {k: vars(v) for k, v in vars(panel).items()}
     for name, query in (
-        ("坐标栏", view.panel),
-        ("寻路", lambda: view.locate("寻路", (0.55, 0, 1, 0.58))),
-        ("孟婆", lambda: view.locate("孟婆", kWhole)),
-        ("出窍", lambda: view.locate("出窍", kDialog)),
-        ("大理选项", lambda: view.locate("大理选项", kDialog, "大理")),
+        ("寻路", view.entry),
+        ("孟婆", view.npc),
+        ("出窍", view.revive),
+        ("大理选项", view.dali),
         ("世界地图雪原", lambda: view.worldTarget("雪原")),
         ("世界地图苗人洞", lambda: view.worldTarget("苗人洞")),
     ):
         box = query()
         if box:
             result[name] = vars(box)
+    result["扩大搜索"] = sorted(view.expanded)
     return result
 
 

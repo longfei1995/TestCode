@@ -84,6 +84,10 @@ class Shot:
     stamp: float
 
 
+class WindowChanged(Uncertain):
+    """采集期间窗口发生变化，需丢弃旧画面。"""
+
+
 class WindowCapture:
     def __init__(self, hwnd, pid):
         self.hwnd = hwnd
@@ -138,7 +142,7 @@ class WindowCapture:
                     break
                 crop = clientCrop(self.hwnd, bounds, self.frame)
                 if bounds != self.bounds():
-                    raise Uncertain("捕获期间窗口尺寸或位置变化，请重新定位")
+                    raise WindowChanged("捕获期间窗口尺寸或位置变化，请重新定位")
                 if crop is not None and crop[4:-4:4, 4:-4:4].std() > 2:
                     self.reason = ""
                     return Shot(crop, bounds, "窗口捕获", time.monotonic())
@@ -151,7 +155,9 @@ class WindowCapture:
             if win32gui.GetAncestor(win32gui.WindowFromPoint(point), 2) != self.hwnd:
                 return None
         rgb = np.asarray(ImageGrab.grab(bbox=(x, y, x+w, y+h), all_screens=True))
-        if self.bounds() != bounds or win32gui.GetForegroundWindow() != self.hwnd or rgb.std() < 2:
+        if self.bounds() != bounds:
+            raise WindowChanged("前台截图期间窗口发生变化，请重新定位")
+        if win32gui.GetForegroundWindow() != self.hwnd or rgb.std() < 2:
             return None
         return Shot(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), bounds, "前台截图", time.monotonic())
 

@@ -8,7 +8,7 @@ import win32gui
 
 from keyboard_simulator import KeyboardSimulator
 from return_vision import ReturnVision, Uncertain
-from window_capture import WindowCapture
+from window_capture import WindowCapture, WindowChanged
 
 
 class Stopped(Exception):
@@ -24,6 +24,7 @@ class GameIO:
         self.camera = WindowCapture(hwnd, pid)
         self.keyboard = KeyboardSimulator()
         self.shot = None
+        self.view = None
         self.foreground = False
 
     def wait(self, seconds=0):
@@ -56,27 +57,40 @@ class GameIO:
         if win32gui.GetForegroundWindow() != self.hwnd:
             raise Uncertain("无法切换前台，请手动激活游戏再试")
 
+    def capture(self):
+        try:
+            return self.camera.take()
+        except WindowChanged:
+            self.report("窗口发生变化，等待稳定后重新定位")
+            self.wait(0.25)
+            return self.camera.take()
+
     def see(self, front=False):
         self.wait()
+        # 采集失败时不能把上一帧当作本次失败画面。
+        self.view = self.shot = None
         if front:
             self.activate()
             self.foreground = True
-        self.shot = self.camera.take()
+        self.shot = self.capture()
         if self.shot is None:
             with self.exclusive():
                 self.activate()
                 self.foreground = True
-                self.shot = self.camera.take()
+                self.shot = self.capture()
             if self.shot is None:
                 raise Uncertain(f"{self.camera.reason or '窗口画面不可用'}，请还原窗口并检查遮挡")
         self.wait()
-        return ReturnVision(self.shot.image)
+        self.view = ReturnVision(self.shot.image)
+        return self.view
 
     def check(self):
         self.wait()
         if self.shot is None or self.camera.bounds() != self.shot.bounds:
+            self.view = None
             raise Uncertain("窗口位置、尺寸或缩放发生变化，请重新定位")
         if time.monotonic() - self.shot.stamp > 8:
+            self.view = None
             raise Uncertain("识别画面已过期，请重试")
         if self.foreground and win32gui.GetForegroundWindow() != self.hwnd:
             raise Uncertain("操作中前台窗口发生变化")

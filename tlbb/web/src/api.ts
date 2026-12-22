@@ -20,9 +20,10 @@ export type Status = 'idle' | 'running' | 'stopping' | 'paused'
 export type States = Record<string, {
   status: Status
   step: string
+  hasFailure: boolean
   logs: {time: string, text: string}[]
 }>
-export interface Preview {src: string, text: string}
+export interface Preview {src: string, text: string, detail: string}
 export interface Bridge {
   load(): Promise<{roles: Role[], keys: string[], windows: GameWindow[]}>
   create(): Promise<Role>
@@ -33,5 +34,6 @@ export interface Bridge {
   start(role: Role, hwnd: number, pid: number): Promise<States>
   stop(id: string|null): Promise<States>
   preview(hwnd: number, pid: number): Promise<Preview>
+  failure(id: string): Promise<Preview>
 }
 declare global { interface Window {pywebview?: {api: Bridge}} }

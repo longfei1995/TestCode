@@ -1,26 +1,10 @@
 """只暴露受限的角色与任务接口。不给网页提供任意按键或文件读写能力。"""
-import base64
 from threading import Lock
 
-import cv2
-
-from return_vision import ReturnVision
+from vision_preview import previewShot
 from role_config import RoleStore, kKeys, newRole
 from task_manager import TaskManager
 from window_capture import WindowCapture, listWindows
-
-
-def describe(image):
-    view = ReturnVision(image)
-    scene, pos = view.position()
-    panel = view.panel()
-    rendered = image.copy()
-    if panel:
-        a, b = panel.point(0, 0), panel.point(1, 1)
-        cv2.rectangle(rendered, a, b, (64, 214, 173), 2)
-    info = f"{scene or '地图未确认'} · {str(pos) if pos else '坐标未确认'} · "
-    info += "找到寻路面板" if panel else "未见寻路面板"
-    return rendered, info
 
 
 class DesktopApi:
@@ -50,6 +34,7 @@ class DesktopApi:
                 raise ValueError("请先停止该角色")
             self._store.remove(roleId)
             self._tasks.states.pop(roleId, None)
+            self._tasks.failures.pop(roleId, None)
 
     def save(self, data):
         with self._lock, self._tasks.lock:
@@ -82,15 +67,14 @@ class DesktopApi:
                 raise ValueError(f"{camera.reason or '暂无有效画面'}，请手动将游戏窗口置于前台后重试")
         finally:
             camera.close()
-        image, info = describe(shot.image)
-        h, w = image.shape[:2]
-        if w > 1100:
-            image = cv2.resize(image, (1100, round(1100*h/w)), interpolation=cv2.INTER_AREA)
-        ok, jpg = cv2.imencode(".jpg", image)
-        if not ok:
-            raise ValueError("无法生成预览")
-        return dict(src="data:image/jpeg;base64," + base64.b64encode(jpg).decode(),
-                    text=f"{shot.source} · {w}×{h} · {info}")
+        return previewShot(shot)
+
+    def failure(self, roleId):
+        with self._tasks.lock:
+            result = self._tasks.failures.get(roleId)
+            if not result:
+                raise ValueError("该角色没有可用的失败画面")
+            return result
 
     def _close(self):
         self._tasks.shutdown()

@@ -5,7 +5,6 @@ datas = [
     ('web/dist', 'web'),
     ('res/icon.ico', '.'),
     ('res/version_history.txt', '.'),
-    ('res/img_src/auto_return', 'img_src/auto_return'),
 ]
 datas += collect_data_files('rapidocr_onnxruntime')
 analysis = Analysis(

@@ -8,17 +8,17 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from game_io import GameIO, Stopped
 from return_task import ReturnTask
-from return_vision import Box, ReturnVision, Uncertain, kDialog, kTemplates, parseCoords, template
+from return_vision import Box, ReturnVision, Uncertain, kDialog, Panel, parseCoords
 from role_config import RoleStore, newRole, validateRole
 from task_manager import TaskManager
-from window_capture import Geometry, Shot
+from vision_preview import previewShot
+from window_capture import Geometry, Shot, WindowChanged
 
 
 class VisionTest(unittest.TestCase):
@@ -31,19 +31,6 @@ class VisionTest(unittest.TestCase):
         for s in ("107", "107,109,110", "来源107,109", "107,xxx"):
             self.assertIsNone(parseCoords(s))
 
-    def testPanelScales(self):
-        panel = template(kTemplates["坐标栏"])
-        for factor in (0.8, 1, 1.25, 1.5, 2):
-            with self.subTest(scale=factor):
-                image = self.image.copy()
-                crop = cv2.resize(panel, None, fx=factor, fy=factor)
-                h, w = crop.shape[:2]
-                image[315:315+h, 940:940+w] = crop
-                box = ReturnVision(image).panel()
-                self.assertIsNotNone(box)
-                for x in (44, 75, 113):
-                    self.assertAlmostEqual(box.point(x/136)[0], 940+x*factor, delta=3)
-
     def testRejectMultipleMatches(self):
         items = [([[0, 0], [20, 10]], "确定", 0.99), ([[20, 0], [40, 10]], "确定", 0.98)]
         vision = ReturnVision(self.image, lambda _: items)
@@ -51,13 +38,71 @@ class VisionTest(unittest.TestCase):
         with self.assertRaises(Uncertain):
             vision.locate("确定", kDialog)
 
-    def testActualMapTemplates(self):
-        for name in ("雪原", "苗人洞", "地府"):
-            img = self.image.copy()
-            crop = template(kTemplates[name])
-            h, w = crop.shape[:2]
-            img[20:20+h, 1100:1100+w] = crop
-            self.assertEqual(ReturnVision(img, lambda _: []).position(), (name, None))
+    def testHeaderSpatialGroups(self):
+        def item(text, x, y):
+            return ([[x, y], [x+48, y+32]], text, 0.99)
+
+        for scene in ("洛阳", "光明殿", "地府", "大理", "苗人洞", "雪原"):
+            items = [item(scene, 360, 40), item("7", 328, 90), item("109", 400, 90)]
+            self.assertEqual(ReturnVision(self.image, lambda _: items).position(), (scene, (7, 109)))
+        for bad in ("71109", "1,2,3", "XYZ"):
+            items = [item("大理城", 360, 40), item(bad, 365, 90)]
+            self.assertEqual(ReturnVision(self.image, lambda _: items).position(), ("大理", None))
+        items = [item("大理寺", 360, 40), item("9 81", 365, 90)]
+        self.assertEqual(ReturnVision(self.image, lambda _: items).position(), ("大理寺", (9, 81)))
+
+    def testNpcListAndDialog(self):
+        view = ReturnVision(self.image)
+        panel = Panel(Box(1170, 494, 27, 16), Box(1202, 494, 27, 16), Box(1234, 494, 36, 16))
+        view.panel = lambda: panel
+        view.words = Mock(return_value=[("孟婆", Box(1140, 390, 22, 12))])
+        self.assertEqual(view.npc().x, 1140)
+        self.assertEqual(view.words.call_args.args[0], panel.names())
+        view.words.return_value *= 2
+        with self.assertRaises(Uncertain):
+            view.npc()
+        view.words.return_value = [("林岩", Box(120, 110, 30, 15)), ("大理", Box(65, 210, 35, 14))]
+        self.assertIsNone(view.dali())
+        view.words.return_value[0] = ("孟婆", Box(120, 110, 30, 15))
+        self.assertIsNone(view.dali())
+        self.image[139, 9:271] = self.image[440, 9:271] = 200
+        self.image[139:441, 9] = self.image[139:441, 270] = 200
+        self.assertEqual(view.dali().x, 65)
+
+    def testReviveContext(self):
+        view = ReturnVision(self.image)
+        view.words = Mock(return_value=[("出窍", Box(610, 360, 40, 20))])
+        self.assertIsNone(view.revive())
+        view.words.return_value.append(("角色死亡", Box(600, 300, 110, 25)))
+        self.assertIsNotNone(view.revive())
+
+    def testCaptureRetriesOnlyBeforeInput(self):
+        io = GameIO(0, 0, threading.Event(), lambda _: None, threading.RLock())
+        bounds = Geometry(20, 20, 1280, 720, 144)
+        io.camera = Mock()
+        io.camera.take.side_effect = [WindowChanged(), Shot(self.image, bounds, "模拟", time.monotonic())]
+        io.wait = Mock()
+        self.assertIs(io.see().image, self.image)
+        io.camera.bounds.return_value = Geometry(20, 20, 1280, 720, 96)
+        with self.assertRaises(Uncertain):
+            io.check()
+        self.assertIsNone(io.view)
+        self.assertEqual(io.camera.take.call_count, 2)
+
+    def testReadOnlyPreview(self):
+        shot = Shot(self.image, Geometry(0, 0, 1280, 720, 96), "测试窗口", time.monotonic())
+        with patch("vision_preview.ReturnVision", return_value=ReturnVision(self.image, lambda _: [])):
+            data = previewShot(shot)
+        self.assertTrue(data["src"].startswith("data:image/jpeg"))
+        self.assertIn("地图未确认", data["text"])
+        self.assertFalse(self.image.any())
+
+    def testConfirmRequiresDestination(self):
+        view = ReturnVision(self.image)
+        view.words = Mock(return_value=[("确认前往苗人洞", Box(600, 300, 110, 25)),
+                                        ("确定", Box(610, 360, 40, 20))])
+        self.assertIsNone(view.confirm("雪原"))
+        self.assertIsNotNone(view.confirm("苗人洞"))
 
     def testOcrPosition(self):
         for title in ("银皑雪原", "苗人洞"):
@@ -109,8 +154,11 @@ class Replay:
         self.actions = []
         self.coords = []
         self.foreground = False
+        self.mounted = False
         self.steps = ["寻路", "孟婆", "大理选项", "大理", scene, "确定", "寻路", "坐标栏", "终点"]
-        self.box = Box(10, 10, 136, 22)
+        self.box = Box(10, 10, 30, 22)
+        self.mapName = scene
+        self.form = Panel(self.box, Box(45, 10, 30, 22), Box(80, 10, 40, 22))
 
     def exclusive(self):
         return nullcontext()
@@ -122,7 +170,7 @@ class Replay:
         pass
 
     def see(self, front=False):
-        self.foreground = front
+        self.foreground = self.foreground or front
         return self
 
     def position(self):
@@ -135,6 +183,18 @@ class Replay:
     def locate(self, name, *args):
         return self.box if self.steps[self.index] == name else None
 
+    def mountState(self):
+        return self.mounted
+
+    def revive(self):
+        return None
+
+    def healthScale(self):
+        return 1.0
+
+    def travelBlocked(self):
+        return False
+
     def confirm(self, scene):
         return self.locate("确定")
 
@@ -142,7 +202,16 @@ class Replay:
         return self.locate(scene)
 
     def panel(self):
-        return self.locate("坐标栏")
+        return self.form if self.index in (1, 2, 7) else None
+
+    def entry(self):
+        return self.locate("寻路")
+
+    def npc(self):
+        return self.locate("孟婆")
+
+    def dali(self):
+        return self.locate("大理选项")
 
     def verifyFields(self, panel, target):
         return tuple(self.coords) == target
@@ -151,17 +220,55 @@ class Replay:
         self.actions.append(key)
         if key == "M":
             self.index += 1
+        elif self.index == 3:
+            self.mounted = True
 
     def click(self, point, double=False):
         if self.index == 1 and not double:
             raise AssertionError("孟婆应双击")
+        if self.index == 7 and point != self.form.move.point():
+            raise AssertionError("未点击实际移动按钮")
         self.index += 1
 
     def number(self, point, value):
+        if point != (self.form.xField, self.form.yField)[len(self.coords) % 2].point():
+            raise AssertionError("坐标输入框不正确")
         self.coords.append(value)
 
 
 class FlowTest(unittest.TestCase):
+    def testNonRouteMonitor(self):
+        for scene in ("洛阳", "光明殿", "大理寺", "地府入口"):
+            io = Replay(scene)
+            io.position = lambda: (scene, (99, 107))
+            ReturnTask(newRole(), io).cycle()
+            self.assertEqual((io.actions, io.index), ([], 0))
+
+    def testNoToggleOrScrollWhenNpcIsMissing(self):
+        io = Replay("雪原")
+        io.index = 1
+        io.npc = lambda: None
+        with self.assertRaisesRegex(Uncertain, "寻找孟婆"):
+            ReturnTask(newRole(), io).cycle()
+        self.assertEqual(io.index, 1)
+        self.assertFalse(io.foreground)
+
+    def testArrivalMustBeConsecutive(self):
+        io = Replay("雪原")
+        io.position = Mock(side_effect=[("雪原", pos) for pos in
+                                        ((107, 109), None, (107, 109), (107, 109))])
+        ReturnTask(newRole(), io).verifyArrival()
+        self.assertEqual(io.position.call_count, 4)
+
+    def testNoClickAfterForegroundFailure(self):
+        io = Replay("雪原")
+        io.see = Mock(side_effect=[io, Uncertain("无法切换前台")])
+        task = ReturnTask(newRole(), io)
+        with patch.object(task, "until", return_value=None):
+            with self.assertRaisesRegex(Uncertain, "前台"):
+                task.transition("寻路", lambda v: v.entry(), lambda v: None)
+        self.assertEqual(io.index, 1)
+
     def testCompleteRoutes(self):
         for scene in ("雪原", "苗人洞"):
             role = newRole()
@@ -223,6 +330,40 @@ class FlowTest(unittest.TestCase):
             manager.shutdown()
         self.assertEqual(executed, [])
         self.assertFalse(manager.workers)
+
+    def testFailureImageLifetime(self):
+        class FailedTask(ReturnTask):
+            def run(self):
+                self.io.view = ReturnVision(np.zeros((700, 900, 3), np.uint8))
+                self.io.view.search("坐标栏", Box(550, 240, 170, 100))
+                self.io.shot = Mock(source="模拟")
+                raise Uncertain("坐标未确认")
+
+        manager = TaskManager(GameIO, FailedTask)
+        a, b = newRole(), newRole()
+        def waitForEnd(role):
+            with manager.lock:
+                worker = manager.workers.get(role["id"])
+            if worker:
+                worker[2].join(2)
+
+        try:
+            manager.start(a, 1, 12)
+            waitForEnd(a)
+            state = manager.snapshot()[a["id"]]
+            self.assertTrue(state["hasFailure"])
+            self.assertNotIn("data:image", str(state))
+            self.assertTrue(manager.failures[a["id"]]["src"].startswith("data:image/jpeg"))
+            manager.start(b, 2, 13)
+            waitForEnd(b)
+            self.assertEqual(len(manager.failures), 2)
+            with manager.lock:
+                manager.start(a, 1, 12)
+                self.assertNotIn(a["id"], manager.failures)
+                self.assertIn(b["id"], manager.failures)
+        finally:
+            manager.shutdown()
+        self.assertEqual(manager.failures, {})
 
     def testConcurrentStops(self):
         class FakeIO(GameIO):

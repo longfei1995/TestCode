@@ -60,7 +60,15 @@ input[type=checkbox]:checked:before {transform:translateX(14px)}
 .logs time {font-variant-numeric:tabular-nums;color:var(--sub);padding-right:18px}
 .overlay {position:fixed;inset:0;display:grid;place-items:center;background:#0f26295e;z-index:3}
 .overlay section {background:white;max-width:92vw;padding:22px;border-radius:15px}
-.overlay img {max-height:74vh;object-fit:contain}
+.vision {min-width:min(440px,90vw);max-height:94vh;overflow:auto}
+.vision p {font-size:13px;overflow-wrap:anywhere}
+.vision img {display:block;margin:14px auto;max-height:64vh;max-width:100%;object-fit:contain;border-radius:6px}
+.legend {display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--sub)}
+.legend span::before {content:"";display:inline-block;margin-right:5px;width:10px;height:10px;border:2px solid #2d9bff}
+.legend span:nth-child(2)::before {border-color:#eeb100}
+.legend span:nth-child(3)::before {border-color:#24bc52}
+.legend span:nth-child(4)::before {border-radius:50%;background:#ef3c37;border:0}
+.legend span:nth-child(5)::before {border-color:#ef3c37}
 @media(max-width:930px){
   main {padding:16px}
   .config {gap:12px}

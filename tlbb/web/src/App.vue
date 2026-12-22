@@ -92,13 +92,17 @@ async function stop(id:string|null){
     notify('已请求停止')
   }catch(e){fail(e)}
 }
-async function inspect(){
+const failedPreview = ref(false)
+async function inspect(failure=false){
   const id=selected.value, w=target.value
-  if(!w) return notify('请先选择游戏窗口',true)
+  if(!failure && !w) return notify('请先选择游戏窗口',true)
   previewing.value=true
   try{
-    const data=await api.preview(w.hwnd,w.pid)
-    if(selected.value===id && target.value===w) preview.value=data
+    const data=failure ? await api.failure(id) : await api.preview(w!.hwnd,w!.pid)
+    if(selected.value===id && (failure ? state.value?.hasFailure : target.value===w)){
+      failedPreview.value=failure
+      preview.value=data
+    }
   }catch(e){fail(e)}finally{previewing.value=false}
 }
 onMounted(()=>{
@@ -144,7 +148,7 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
           <option v-for="w in windows" :key="binding(w)" :value="binding(w)">{{w.title}} · {{w.width}}×{{w.height}} · #{{w.hwnd}}</option>
         </select>
         <button aria-label="刷新窗口" title="刷新窗口" :disabled="busy" @click="run(refresh)"><RefreshCw/></button>
-        <button :disabled="!target || previewing" @click="inspect"><Image/>{{previewing?'识别中…':'识别预览'}}</button>
+        <button :disabled="!target || previewing" @click="inspect()"><Image/>{{previewing?'识别中…':'识别预览'}}</button>
       </div>
       <fieldset :disabled="locked || busy" class="config">
         <section>
@@ -166,7 +170,7 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
               <option v-for="k in keys" :key="k">{{k}}</option>
             </select>
           </div>
-          <small class="block mt-3">下马键也用于途中上马。请核对游戏内的骑乘、召宠和战斗键位。</small>
+          <small class="block mt-3">下马键也用于上马。请用识别预览核对骑乘和步行状态。途中落马后若仍在移动，将继续步行。</small>
         </section>
       </fieldset>
       <div class="toolbar flex gap-2 items-center">
@@ -177,7 +181,9 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
         <button v-else class="primary" :disabled="busy||!target" @click="run(start)"><Play/>开始回点</button>
       </div>
       <section class="logs">
-        <h2><ScrollText/>运行日志</h2>
+        <h2><ScrollText/>运行日志
+          <button v-if="state?.hasFailure" class="ml-auto stop" :disabled="previewing" @click="inspect(true)"><Image/>查看失败画面</button>
+        </h2>
         <div v-for="(line,i) in [...(state?.logs || [])].reverse()" :key="i"><time>{{line.time}}</time>{{line.text}}</div>
         <small v-if="!state?.logs.length">启动后将在这里显示当前角色的识别和操作记录。</small>
       </section>
@@ -185,9 +191,11 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
   </div>
   <p v-else class="p-8" role="status">{{message}}</p>
   <div v-if="preview||deleting" class="overlay" @click.self="preview=undefined;deleting=false">
-    <section v-if="preview" role="dialog" aria-label="识别预览">
-      <div class="flex items-center gap-3 justify-between mb-3"><b>{{preview.text}}</b><button aria-label="关闭预览" @click="preview=undefined"><X/></button></div>
+    <section v-if="preview" class="vision" role="dialog" aria-label="识别预览">
+      <div class="flex items-center gap-3 justify-between mb-2"><b>{{failedPreview?'失败画面':'当前预览'}} · {{preview.text}}</b><button aria-label="关闭预览" @click="preview=undefined"><X/></button></div>
+      <p :class="{error:failedPreview}">{{preview.detail}}</p>
       <img :src="preview.src" alt="游戏客户区识别结果"/>
+      <div class="legend"><span>搜索范围</span><span>扩大范围</span><span>已确认</span><span>预计点击点</span><span v-if="failedPreview">失败区域</span></div>
     </section>
     <section v-else role="dialog" aria-label="删除角色">
       <p class="mb-5">确定删除「{{role?.name}}」的本地配置吗？</p>

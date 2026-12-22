@@ -6,6 +6,8 @@ from datetime import datetime
 
 from game_io import GameIO, Stopped
 from return_task import ReturnTask
+from return_vision import Uncertain
+from vision_preview import failurePreview
 
 
 class TaskManager:
@@ -16,6 +18,7 @@ class TaskManager:
         self.lock = threading.RLock()
         self.workers = {}
         self.states = {}
+        self.failures = {}
         self.closing = False
 
     def start(self, role, hwnd, pid):
@@ -26,7 +29,10 @@ class TaskManager:
             if roleId in self.workers or any(w[0] == hwnd for w in self.workers.values()):
                 raise ValueError("该角色或窗口已有运行中的任务")
             stop = threading.Event()
-            state = dict(status="running", step="启动中", logs=deque(maxlen=80), hwnd=hwnd)
+            delay = min(len(self.workers)*0.15, 1.5)
+            state = dict(status="running", step="启动中", logs=deque(maxlen=80), hwnd=hwnd,
+                         hasFailure=False)
+            self.failures.pop(roleId, None)
             self.states[roleId] = state
 
             def report(text):
@@ -36,14 +42,21 @@ class TaskManager:
 
             def run():
                 io = None
+                failure = None
                 status, reason = "idle", "已停止"
                 try:
                     io = self.ioFactory(hwnd, pid, stop, report, self.inputLock)
+                    io.wait(delay)
                     self.taskFactory(deepcopy(role), io).run()
                 except Stopped:
                     pass
                 except Exception as exc:
                     status, reason = "paused", str(exc) or type(exc).__name__
+                    if isinstance(exc, Uncertain) and io and not stop.is_set():
+                        try:
+                            failure = failurePreview(io, state["step"], reason)
+                        except Exception:
+                            report("未能生成局部失败画面")
                 finally:
                     try:
                         if io:
@@ -52,6 +65,9 @@ class TaskManager:
                         report(f"释放截图资源时出错：{exc}")
                     with self.lock:
                         state["status"] = "idle" if stop.is_set() else status
+                        if failure and not stop.is_set():
+                            self.failures[roleId] = failure
+                            state["hasFailure"] = True
                         report("已停止" if stop.is_set() else reason)
                         self.workers.pop(roleId, None)
 
@@ -83,3 +99,5 @@ class TaskManager:
             threads = [w[2] for w in self.workers.values()]
         for thread in threads:
             thread.join()
+        with self.lock:
+            self.failures.clear()

@@ -33,11 +33,13 @@ def main():
     checking = "--self-check" in sys.argv
     if checking:
         import cv2
-        from return_vision import kOcr, kTemplates, template
+        import numpy as np
+        from return_vision import kOcr
         from windows_capture import WindowsCapture
-        for path in kTemplates.values():
-            template(path)
-        if not kOcr(cv2.resize(template(kTemplates["雪原"]), None, fx=4, fy=4)):
+        sample = np.zeros((80, 200, 3), np.uint8)
+        cv2.putText(sample, "107", (10, 62), cv2.FONT_HERSHEY_SIMPLEX, 2, (255, 255, 255), 3)
+        digits = kOcr(sample, single=True)
+        if not digits or digits[0][0].strip() != "107" or not kOcr(sample):
             raise RuntimeError("OCR 模型检查失败")
     api = DesktopApi()
     window = webview.create_window("豆子助手 · 自动回点", url=str(index), js_api=api,

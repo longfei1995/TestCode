@@ -1,13 +1,28 @@
-"""真实 ONNX 模型与仓库模板的合成画面验证，不访问屏幕。"""
+"""运行时绘制独立测试画面，使用真实离线 OCR，不读取桌面或游戏资源。"""
 from pathlib import Path
 import sys
 import unittest
 
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from return_vision import ReturnVision, template, kTemplates
+from return_vision import ReturnVision, Uncertain
+
+
+def form(scale=1, filled=False, label="移动"):
+    image = Image.new("RGB", (160, 36), "#262626")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype("msyh.ttc", 12)
+    draw.text((17, 17), "坐标", font=font, fill="gold", anchor="mm")
+    for x, number in ((36, "107"), (68, "109")):
+        draw.rectangle((x-1, 9, x+27, 26), fill="black", outline="#998855")
+        if filled:
+            draw.text((x+13, 17), number, font=font, fill="white", anchor="mm")
+    draw.rectangle((99, 9, 136, 26), fill="#271700", outline="#bf9b61")
+    draw.text((118, 17), label, font=font, fill="gold", anchor="mm")
+    return cv2.resize(np.array(image)[:, :, ::-1], None, fx=scale, fy=scale)
 
 
 class RecognitionTest(unittest.TestCase):
@@ -15,21 +30,45 @@ class RecognitionTest(unittest.TestCase):
         for w, h, scale in ((1024, 768, 1), (1280, 720, 1.25), (1920, 1080, 1.5)):
             for scene in ("雪原", "苗人洞", "地府"):
                 with self.subTest(size=(w, h), scene=scene):
-                    image = np.zeros((h, w, 3), np.uint8)
-                    name = cv2.resize(template(kTemplates[scene]), None, fx=scale, fy=scale)
-                    image[24:24+len(name), w-180:w-180+name.shape[1]] = name
-                    cv2.putText(image, "(107,109)", (w-180, 100), cv2.FONT_HERSHEY_SIMPLEX,
-                                0.55*scale, (255, 255, 255), 1, cv2.LINE_AA)
-                    self.assertEqual(ReturnVision(image).position(), (scene, (107, 109)))
+                    image = Image.new("RGB", (w, h))
+                    draw = ImageDraw.Draw(image)
+                    x = w-round(102*scale)
+                    draw.text((x, round(18*scale)), scene, font=ImageFont.truetype("msyhbd.ttc", round(15*scale)),
+                              fill="gold", anchor="mm")
+                    draw.text((x, round(39*scale)), "107   109", font=ImageFont.truetype("msyh.ttc", round(13*scale)),
+                              fill="white", anchor="mm")
+                    view = ReturnVision(np.array(image)[:, :, ::-1])
+                    self.assertEqual(view.position(), (scene, (107, 109)))
+
+    def testPanelScales(self):
+        for factor in (0.8, 1, 1.25, 1.5, 2):
+            with self.subTest(scale=factor):
+                image = np.zeros((720, 1280, 3), np.uint8)
+                row = form(factor)
+                h, w = row.shape[:2]
+                image[315:315+h, 1280-w:] = row
+                view = ReturnVision(image)
+                panel = view.panel()
+                self.assertIsNotNone(panel)
+                for field, x in zip((panel.xField, panel.yField, panel.move), (49, 81, 118)):
+                    self.assertAlmostEqual(field.point()[0], 1280-w+x*factor, delta=3)
+                self.assertIsNone(view.entry())
+
+    def testWrongButtonAndDuplicate(self):
+        image = np.zeros((720, 1280, 3), np.uint8)
+        image[300:336, -160:] = form(label="取消")
+        self.assertIsNone(ReturnVision(image).panel())
+        image[300:336, -160:] = image[450:486, -160:] = form()
+        with self.assertRaises(Uncertain):
+            ReturnVision(image).panel()
 
     def testFilledForm(self):
         image = np.zeros((720, 1280, 3), np.uint8)
-        image[300:322, 900:1036] = template(kTemplates["坐标栏"])
-        for x, t in ((933, "107"), (964, "109")):
-            cv2.putText(image, t, (x, 315), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.38, (255, 255, 255), 1, cv2.LINE_AA)
+        image[300:336, 910:1070] = form(filled=True)
         view = ReturnVision(image)
         panel = view.panel()
+        self.assertIn("坐标栏", view.expanded)
+        self.assertIsNotNone(panel)
         self.assertTrue(view.verifyFields(panel, (107, 109)))
         self.assertFalse(view.verifyFields(panel, (109, 107)))
 
