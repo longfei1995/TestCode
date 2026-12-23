@@ -1,6 +1,8 @@
-"""只暴露受限的角色与任务接口。不给网页提供任意按键或文件读写能力。"""
+"""桌面端只暴露配置与任务接口。按键限定到绑定窗口，连点只能通过全局热键启动。"""
 from threading import Lock
 
+from mouse_clicker import ClickHotkeys
+from auto_key import parseSequence
 from vision_preview import previewShot
 from role_config import RoleStore, kKeys, newRole
 from task_manager import TaskManager
@@ -8,9 +10,11 @@ from window_capture import WindowCapture, listWindows
 
 
 class DesktopApi:
-    def __init__(self):
+    def __init__(self, enableHotkeys=True):
         self._store = RoleStore()
         self._tasks = TaskManager()
+        self._hotkeys = ClickHotkeys(self._tasks)
+        self._enableHotkeys = enableHotkeys
         self._lock = Lock()
 
     def _binding(self, hwnd, pid):
@@ -19,7 +23,10 @@ class DesktopApi:
 
     def load(self):
         with self._lock:
-            return {"roles": list(self._store.roles.values()), "keys": kKeys, "windows": listWindows()}
+            if self._enableHotkeys:
+                self._hotkeys.start()
+            return {"roles": list(self._store.roles.values()), "keys": kKeys, "windows": listWindows(),
+                    "clickConfig": self._hotkeys.config, "hotkeyError": self._hotkeys.error}
 
     def windows(self):
         return listWindows()
@@ -43,13 +50,28 @@ class DesktopApi:
             return self._store.save(data)
 
     def start(self, data, hwnd, pid):
+        return self._startRole(data, hwnd, pid, self._tasks.start)
+
+    def startAutoKey(self, data, hwnd, pid):
+        if not parseSequence(data["autoKey"]["sequence"]):
+            raise ValueError("请输入按键序列")
+        return self._startRole(data, hwnd, pid, self._tasks.startAutoKey)
+
+    def _startRole(self, data, hwnd, pid, startTask):
         self._binding(hwnd, pid)
         role = self.save(data)
         with self._lock:
             if role["id"] not in self._store.roles:
                 raise ValueError("角色已被删除")
-            self._tasks.start(role, hwnd, pid)
+            startTask(role, hwnd, pid)
         return self.status()
+
+    def saveClickConfig(self, data):
+        with self._lock:
+            return self._hotkeys.save(data)
+
+    def stopClick(self):
+        return self.stop("click")
 
     def stop(self, roleId):
         self._tasks.stop(roleId)
@@ -77,4 +99,7 @@ class DesktopApi:
             return result
 
     def _close(self):
-        self._tasks.shutdown()
+        with self._lock:
+            self._enableHotkeys = False
+            self._tasks.shutdown()
+            self._hotkeys.close()

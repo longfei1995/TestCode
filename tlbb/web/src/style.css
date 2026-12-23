@@ -17,6 +17,14 @@ header {padding:0 26px;height:66px;border-bottom:1px solid var(--line);backgroun
 header strong {font-size:18px;letter-spacing:.04em}
 .brand {color:white;background:var(--jade);display:grid;place-items:center;width:35px;height:35px;border-radius:10px}
 .divider {height:17px;width:1px;background:var(--line);margin:0 5px}
+nav button {color:var(--sub);border-color:transparent}
+nav button[aria-pressed=true] {color:var(--jade);background:#e2f2eb;font-weight:600}
+kbd {background:white;border:1px solid var(--line);border-bottom-width:2px;border-radius:6px;padding:3px 7px;font-size:12px}
+.config.sequence {grid-template-columns:minmax(0,1fr)}
+.sequence textarea {border:1px solid var(--line);font:16px/1.6 Consolas,monospace;width:100%;border-radius:8px;padding:10px;resize:vertical}
+.sequence textarea:disabled {background:#f7f9f9}
+.duration {width:96px}
+.hotkey {width:min(65%,170px)}
 .subtitle,small,.toolbar span:not(.error) {color:var(--sub)}
 small,.toolbar span {font-size:12px}
 .workspace {display:grid;grid-template-columns:clamp(190px,23%,254px) minmax(0,1fr);min-height:calc(100vh - 66px)}

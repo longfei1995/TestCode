@@ -1,4 +1,11 @@
 export type Action = 'dismount' | 'summon' | 'battle'
+export type TaskKind = 'return' | 'keys' | 'click'
+export interface ClickConfig {
+  button: 'left' | 'right'
+  intervalMs: number
+  start: string
+  stop: string
+}
 export interface Role {
   id: string
   name: string
@@ -7,6 +14,7 @@ export interface Role {
   y: number
   interval: number
   revive: boolean
+  autoKey: {sequence: string, intervalMs: number}
   actions: Record<Action, {enabled: boolean, key: string}>
 }
 export interface GameWindow {
@@ -18,20 +26,27 @@ export interface GameWindow {
 }
 export type Status = 'idle' | 'running' | 'stopping' | 'paused'
 export type States = Record<string, {
+  kind: TaskKind
   status: Status
   step: string
+  currentKey?: string
+  cycles?: number
+  count?: number
   hasFailure: boolean
   logs: {time: string, text: string}[]
 }>
 export interface Preview {src: string, text: string, detail: string}
 export interface Bridge {
-  load(): Promise<{roles: Role[], keys: string[], windows: GameWindow[]}>
+  load(): Promise<{roles: Role[], keys: string[], windows: GameWindow[], clickConfig: ClickConfig, hotkeyError: string}>
   create(): Promise<Role>
   save(role: Role): Promise<Role>
   remove(id: string): Promise<void>
   windows(): Promise<GameWindow[]>
   status(): Promise<States>
   start(role: Role, hwnd: number, pid: number): Promise<States>
+  startAutoKey(role: Role, hwnd: number, pid: number): Promise<States>
+  saveClickConfig(config: ClickConfig): Promise<ClickConfig>
+  stopClick(): Promise<States>
   stop(id: string|null): Promise<States>
   preview(hwnd: number, pid: number): Promise<Preview>
   failure(id: string): Promise<Preview>

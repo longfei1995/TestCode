@@ -6,6 +6,27 @@ import random
 import ctypes
 from typing import Union, List
 
+
+def validateInterval(value):
+    if type(value) is not int or not 10 <= value <= 60000:
+        raise ValueError("间隔必须是 10 到 60000 之间的整数（毫秒）")
+    return value
+
+
+def repeatInput(stop, intervalMs, send):
+    """按相邻两次按下的时间计时，错过的操作不补发。"""
+    period = validateInterval(intervalMs) / 1000
+    hold = min(period / 2, 0.03)
+    while not stop.is_set():
+        deadline = time.monotonic() + period
+        send(hold)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            remaining = period - (-remaining % period)
+        if stop.wait(remaining):
+            break
+
+
 class KeyboardSimulator:
     """键盘模拟器"""
     # 虚拟键码映射表
@@ -97,6 +118,31 @@ class KeyboardSimulator:
         key = key.upper()
         return self.kVirtualKeyCode.get(key, 0)
     
+    def tapKey(self, key, hwnd, stop, hold):
+        """后台短按。停止等待时仍须向原窗口发送抬起消息。"""
+        vk = self.getVirtualKeyCode(key)
+        if not vk:
+            raise ValueError(f"未知按键：{key}")
+        scan = win32api.MapVirtualKey(vk, 0)
+        flags = 1 | (scan << 16)
+        if key in ("LEFT", "RIGHT", "UP", "DOWN", "INSERT", "DELETE", "HOME", "END",
+                   "PAGEUP", "PAGEDOWN", "DIVIDE"):
+            flags |= 1 << 24
+        win32api.PostMessage(hwnd, win32con.WM_KEYDOWN, vk, flags)
+        try:
+            stop.wait(hold)
+        finally:
+            win32api.PostMessage(hwnd, win32con.WM_KEYUP, vk, flags | 0xC0000000)
+
+    def clickCurrent(self, button, stop, hold):
+        """使用系统当前光标位置，绝不调用 SetCursorPos。"""
+        down, up = self._getMouseEventFlags(button)
+        win32api.mouse_event(down, 0, 0, 0, 0)
+        try:
+            stop.wait(hold)
+        finally:
+            win32api.mouse_event(up, 0, 0, 0, 0)
+
     def pressKey(self, key: Union[str, int], hwnd) -> bool:
         """按下并释放一个键
         Args:

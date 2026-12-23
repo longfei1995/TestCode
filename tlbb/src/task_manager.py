@@ -4,7 +4,9 @@ from collections import deque
 from copy import deepcopy
 from datetime import datetime
 
+from auto_key import runAutoKey
 from game_io import GameIO, Stopped
+from mouse_clicker import runClick
 from return_task import ReturnTask
 from return_vision import Uncertain
 from vision_preview import failurePreview
@@ -22,16 +24,39 @@ class TaskManager:
         self.closing = False
 
     def start(self, role, hwnd, pid):
-        roleId = role["id"]
+        self._start("return", role["id"], role, hwnd, pid, "启动回点 · " + role["scene"])
+
+    def startAutoKey(self, role, hwnd, pid):
+        if not role["autoKey"]["sequence"]:
+            raise ValueError("请输入按键序列")
+        self._start("keys", role["id"], role["autoKey"], hwnd, pid, "启动自动按键")
+
+    def startClick(self, config):
+        with self.lock:
+            if self.closing or "click" in self.workers:
+                return
+            try:
+                self._start("click", "click", config, None, None, "开始连点")
+            except (ValueError, RuntimeError) as exc:
+                log = dict(time=datetime.now().strftime("%H:%M:%S"), text=str(exc))
+                self.states["click"] = dict(kind="click", status="paused", step=str(exc),
+                                            count=0, logs=[log], hasFailure=False)
+
+    def _start(self, kind, roleId, data, hwnd, pid, description):
         with self.lock:
             if self.closing:
                 raise ValueError("助手正在关闭")
+            if kind == "return" and "click" in self.workers:
+                raise ValueError("请先停止鼠标连点，再启动自动回点")
+            if kind == "click" and any(self.states[k]["kind"] == "return" for k in self.workers):
+                raise ValueError("请先停止所有回点任务，再启动连点")
             if roleId in self.workers or any(w[0] == hwnd for w in self.workers.values()):
                 raise ValueError("该角色或窗口已有运行中的任务")
+            config = deepcopy(data)
             stop = threading.Event()
             delay = min(len(self.workers)*0.15, 1.5)
             state = dict(status="running", step="启动中", logs=deque(maxlen=80), hwnd=hwnd,
-                         hasFailure=False)
+                         hasFailure=False, kind=kind, count=0, currentKey="", cycles=0)
             self.failures.pop(roleId, None)
             self.states[roleId] = state
 
@@ -40,14 +65,23 @@ class TaskManager:
                     state["step"] = text
                     state["logs"].append(dict(time=datetime.now().strftime("%H:%M:%S"), text=text))
 
+            def progress(**values):
+                with self.lock:
+                    state.update(values)
+
             def run():
                 io = None
                 failure = None
                 status, reason = "idle", "已停止"
                 try:
-                    io = self.ioFactory(hwnd, pid, stop, report, self.inputLock)
-                    io.wait(delay)
-                    self.taskFactory(deepcopy(role), io).run()
+                    if kind == "click":
+                        runClick(config, stop, progress)
+                    elif kind == "keys":
+                        runAutoKey(config, hwnd, pid, stop, progress)
+                    else:
+                        io = self.ioFactory(hwnd, pid, stop, report, self.inputLock)
+                        io.wait(delay)
+                        self.taskFactory(config, io).run()
                 except Stopped:
                     pass
                 except Exception as exc:
@@ -71,9 +105,9 @@ class TaskManager:
                         report("已停止" if stop.is_set() else reason)
                         self.workers.pop(roleId, None)
 
-            thread = threading.Thread(target=run, name=f"回点-{roleId[:6]}")
+            thread = threading.Thread(target=run, name=f"{kind}-{roleId[:6]}")
             self.workers[roleId] = (hwnd, stop, thread)
-            report("启动回点 · " + role["scene"])
+            report(description)
             try:
                 thread.start()
             except RuntimeError:

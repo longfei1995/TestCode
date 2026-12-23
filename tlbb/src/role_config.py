@@ -5,11 +5,13 @@ from pathlib import Path
 
 import yaml
 
+from auto_key import validateAutoKey
 from game_param import getWebConfigDir, kDefaultKey
 
 kActions = ("dismount", "summon", "battle")
 kKeys = [f"F{i}" for i in range(1, 13)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 kMaps = ("雪原", "苗人洞")
+kDefaultAutoKey = dict(sequence="", intervalMs=300)
 
 
 def newRole(name="角色 1"):
@@ -19,6 +21,7 @@ def newRole(name="角色 1"):
     return {
         "id": uuid.uuid4().hex, "name": name, "scene": "雪原",
         "x": 107, "y": 109, "interval": 20, "revive": False,
+        "autoKey": kDefaultAutoKey.copy(),
         "actions": {
             "dismount": {"enabled": False, "key": horse if horse in kKeys else "F10"},
             "summon": {"enabled": False, "key": summon if summon in kKeys else "F5"},
@@ -42,6 +45,7 @@ def validateRole(data):
         if type(value) is not int or not low <= value <= high:
             raise ValueError(f"{key} 必须是 {low} 到 {high} 之间的整数")
         role[key] = value
+    role["autoKey"] = validateAutoKey(data.get("autoKey", kDefaultAutoKey))
     role["actions"] = {}
     for action in kActions:
         item = data["actions"][action]

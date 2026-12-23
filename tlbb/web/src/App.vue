@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import {computed, ref, onMounted, onUnmounted} from 'vue'
-import {MountainSnow, Plus, Square, Image, RefreshCw, Trash2, Save, Play, Waypoints, Monitor, ScrollText, X, SlidersHorizontal} from 'lucide-vue-next'
-import type {Role, Action, Bridge, GameWindow, Preview, States, Status} from './api'
+import {MountainSnow, Plus, Square, Image, RefreshCw, Trash2, Save, Play, Waypoints, Monitor,
+        ScrollText, X, SlidersHorizontal, Keyboard, MousePointerClick} from 'lucide-vue-next'
+import type {Role, Action, Bridge, GameWindow, Preview, States, Status, ClickConfig, TaskKind} from './api'
 
+const tabs:Record<TaskKind,string> = {return:'自动回点',click:'鼠标连点',keys:'自动按键'}
+const tab = ref<TaskKind>('return')
+const clickDraft = ref<ClickConfig>(), applied = ref<ClickConfig>(), hotkeyError = ref('')
 const actionNames: Record<Action,string> = {dismount:'到点下马',summon:'召唤宠物',battle:'开启战斗'}
 const labels: Record<Status,string> = {running:'运行中',idle:'未运行',stopping:'停止中',paused:'需检查'}
 const roles = ref<Role[]>([]), keys = ref<string[]>([]), windows = ref<GameWindow[]>([])
@@ -10,10 +14,13 @@ const selected = ref(''), bindings = ref<Record<string,string>>({}), states = re
 const busy = ref(false), previewing = ref(false), message = ref('正在连接本地助手…')
 const error = ref(false), preview = ref<Preview>(), deleting = ref(false)
 const role = computed(() => roles.value.find(r=>r.id===selected.value))
-const state = computed(() => states.value[selected.value])
+const state = computed(() => states.value[tab.value==='click' ? 'click' : selected.value])
 const status = (id:string):Status => states.value[id]?.status ?? 'idle'
 const active = (id:string) => ['running','stopping'].includes(status(id))
 const running = computed(()=>roles.value.filter(r=>active(r.id)).length)
+const clicking = computed(()=>active('click'))
+const returning = computed(()=>roles.value.some(r=>active(r.id) && states.value[r.id].kind==='return'))
+const clickWarning = computed(()=>hotkeyError.value || (status('click')==='paused' ? states.value.click.step : ''))
 const locked = computed(()=>active(selected.value))
 const target = computed(()=>windows.value.find(w=>binding(w)===bindings.value[selected.value]))
 const binding = (w:GameWindow) => w.pid + '/' + w.hwnd
@@ -32,6 +39,10 @@ function choose(id:string){
   deleting.value=false
   notify('')
 }
+function switchTab(next:TaskKind){
+  tab.value=next
+  choose(selected.value)
+}
 async function refresh(){
   windows.value=await api.windows()
   for (const id in bindings.value){
@@ -47,10 +58,13 @@ async function load(){
     roles.value=data.roles
     keys.value=data.keys
     windows.value=data.windows
+    applied.value=data.clickConfig
+    clickDraft.value={...data.clickConfig}
+    hotkeyError.value=data.hotkeyError
     choose(data.roles[0].id)
     await poll()
   })
-  timer=window.setInterval(poll,850)
+  timer=window.setInterval(poll,400)
 }
 async function poll(){
   if(loading || !api) return
@@ -76,17 +90,25 @@ async function save(){
   Object.assign(role.value!,data)
   notify('角色配置已保存')
 }
+async function saveClick(){
+  const config=await api.saveClickConfig(clickDraft.value!)
+  applied.value=config
+  clickDraft.value={...config}
+  hotkeyError.value=''
+  notify('连点设置已保存，快捷键已生效')
+}
 async function start(){
   const w=target.value
   if(!w) return notify('请先选择游戏窗口',true)
-  const data=await api.start(role.value!,w.hwnd,w.pid)
+  const data=tab.value==='keys' ? await api.startAutoKey(role.value!,w.hwnd,w.pid)
+                               : await api.start(role.value!,w.hwnd,w.pid)
   revision++
   states.value=data
   notify('配置已保存，任务已启动')
 }
 async function stop(id:string|null){
   try{
-    const data=await api.stop(id)
+    const data=id==='click' ? await api.stopClick() : await api.stop(id)
     revision++
     states.value=data
     notify('已请求停止')
@@ -99,7 +121,7 @@ async function inspect(failure=false){
   previewing.value=true
   try{
     const data=failure ? await api.failure(id) : await api.preview(w!.hwnd,w!.pid)
-    if(selected.value===id && (failure ? state.value?.hasFailure : target.value===w)){
+    if(tab.value==='return' && selected.value===id && (failure ? state.value?.hasFailure : target.value===w)){
       failedPreview.value=failure
       preview.value=data
     }
@@ -116,11 +138,30 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
 <template>
   <header class="flex items-center gap-3">
     <span class="brand"><MountainSnow :size="24"/></span><strong>豆子助手</strong>
-    <span class="divider"></span><span class="subtitle">自动回点</span>
-    <button class="ml-auto stop" :disabled="!running" @click="stop(null)"><Square/>全部停止</button>
+    <span class="divider"></span>
+    <nav class="flex items-center gap-1" aria-label="助手功能">
+      <button v-for="(title,id) in tabs" :key="id" :data-task="id" :aria-pressed="tab===id" :disabled="busy" @click="switchTab(id)">
+        <Waypoints v-if="id==='return'"/><MousePointerClick v-else-if="id==='click'"/><Keyboard v-else/>
+        {{title}}
+        <span v-if="id==='click' && (clicking || clickWarning)" class="badge" :class="clicking?'running':'paused'"
+              :title="clicking?'正在连点':clickWarning"></span>
+      </button>
+    </nav>
+    <button class="ml-auto stop" :disabled="!running && !clicking" @click="stop(null)"><Square/>全部停止</button>
   </header>
   <div v-if="role" class="workspace">
-    <aside>
+    <aside v-if="tab==='click' && applied">
+      <h2><Keyboard/>全局快捷键</h2>
+      <template v-if="!hotkeyError">
+        <div class="line">开始连点 <kbd>{{applied.start}}</kbd></div>
+        <div class="line">停止连点 <kbd>{{applied.stop}}</kbd></div>
+        <div class="line">已应用 <b>{{applied.button==='left'?'左键':'右键'}} · {{applied.intervalMs}} ms</b></div>
+        <small>助手在后台或最小化时也可使用。</small>
+      </template>
+      <p v-else class="error text-sm">{{hotkeyError}}</p>
+      <div class="hint">连点会跟随鼠标移动，作用于光标下的任何应用。移动到其他位置前，请先按停止热键。</div>
+    </aside>
+    <aside v-else>
       <div class="flex items-center justify-between mb-4">
         <b>角色列表</b><small>{{running}} / {{roles.length}} 运行中</small>
       </div>
@@ -130,17 +171,58 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
           <b class="truncate">{{r.name || '未命名'}}</b>
           <span class="badge" :class="status(r.id)">{{labels[status(r.id)]}}</span>
         </span>
-        <small>{{r.scene}} · {{r.x}}, {{r.y}}</small>
+        <small v-if="active(r.id)" class="block truncate">{{tabs[states[r.id].kind]}} · {{states[r.id].step}}</small>
+        <small v-else-if="tab==='keys'" class="block truncate">{{r.autoKey.sequence || '未设置按键序列'}}</small>
+        <small v-else>{{r.scene}} · {{r.x}}, {{r.y}}</small>
       </button>
       <button class="add" :disabled="busy" @click="run(add)"><Plus/>添加角色</button>
-      <div class="hint"><span class="flex items-center gap-2"><Monitor/>后台优先</span>
+      <div v-if="tab==='keys'" class="hint"><span class="flex items-center gap-2"><Monitor/>后台按键</span>
+      按键仅发往绑定的窗口，切换到其他应用后仍会继续。请勿最小化目标窗口。同一窗口只能运行一个任务。</div>
+      <div v-else class="hint"><span class="flex items-center gap-2"><Monitor/>后台优先</span>
       后台画面或操作无法确认时，助手会尝试切换到游戏前台。</div>
     </aside>
     <main>
-      <section class="hero" :class="{cave:role.scene==='苗人洞'}">
+      <template v-if="tab==='click' && clickDraft && applied">
+        <section class="hero">
+          <p>鼠标连点　/　{{labels[status('click')]}}</p>
+          <h1>{{state?.count ?? 0}} <span>次点击</span></h1>
+          <div class="step" role="status" :class="{error:!!clickWarning || returning}">
+            {{returning ? '请先停止所有回点任务，再启动连点' : clickWarning ||
+              (clicking ? '按 '+applied.stop+' 停止连点' : '将鼠标移到目标位置，按 '+applied.start+' 开始连点')}}
+          </div>
+        </section>
+        <fieldset class="config mt-4" :disabled="clicking || busy">
+          <section>
+            <h2><MousePointerClick/>点击设置</h2>
+            <label class="line">点击按键<select v-model="clickDraft.button">
+              <option value="left">鼠标左键</option><option value="right">鼠标右键</option>
+            </select></label>
+            <label class="line">点击间隔（ms）<input class="duration" type="number" min="10" max="60000" v-model.number="clickDraft.intervalMs"/></label>
+            <small>支持 10 至 60000 毫秒。连点与自动回点不能同时运行。</small>
+          </section>
+          <section>
+            <h2><Keyboard/>快捷键设置</h2>
+            <label class="line">开始热键<input class="hotkey" v-model.trim="clickDraft.start" placeholder="Ctrl+F11"/></label>
+            <label class="line">停止热键<input class="hotkey" v-model.trim="clickDraft.stop" placeholder="Ctrl+F12"/></label>
+            <small>输入组合键名称，如 Ctrl+F8、Alt+S，保存后生效。</small>
+          </section>
+        </fieldset>
+        <div class="toolbar flex gap-2 items-center">
+          <span role="status" class="flex-1" :class="{error}">{{message}}</span>
+          <button class="primary" :disabled="clicking || busy" @click="run(saveClick)"><Save/>保存并应用</button>
+          <button class="stop" :disabled="status('click')!=='running'" @click="stop('click')"><Square/>停止连点</button>
+        </div>
+      </template>
+      <template v-else>
+      <section v-if="tab==='return'" class="hero" :class="{cave:role.scene==='苗人洞'}">
         <p>{{role.name}}　/　回点目标</p>
         <h1>{{role.scene}} <span>({{role.x}}, {{role.y}})</span></h1>
-        <div class="step" aria-live="polite">{{state?.step || '选择游戏窗口后，点击“开始回点”即可从当前场景出发'}}</div>
+        <div class="step" aria-live="polite">{{clicking ? '请先停止连点，再启动回点' : state?.kind==='return' ? state.step : '选择游戏窗口后，点击“开始回点”即可从当前场景出发'}}</div>
+      </section>
+      <section v-else class="hero">
+        <p>{{role.name}}　/　自动按键</p>
+        <h1>{{state?.kind==='keys' ? state.currentKey || '—' : '—'}} <span>当前按键　·　已循环 {{state?.kind==='keys' ? state.cycles : 0}} 次</span></h1>
+        <div class="step">{{state?.kind==='keys' ? state.step : '选择游戏窗口，设置按键序列后开始循环'}}</div>
       </section>
       <div class="flex items-center gap-2 mt-4 mb-4">
         <select class="flex-1 min-w-0" aria-label="游戏窗口" v-model="bindings[selected]" :disabled="locked || busy">
@@ -148,9 +230,18 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
           <option v-for="w in windows" :key="binding(w)" :value="binding(w)">{{w.title}} · {{w.width}}×{{w.height}} · #{{w.hwnd}}</option>
         </select>
         <button aria-label="刷新窗口" title="刷新窗口" :disabled="busy" @click="run(refresh)"><RefreshCw/></button>
-        <button :disabled="!target || previewing" @click="inspect()"><Image/>{{previewing?'识别中…':'识别预览'}}</button>
+        <button v-if="tab==='return'" :disabled="!target || previewing" @click="inspect()"><Image/>{{previewing?'识别中…':'识别预览'}}</button>
       </div>
-      <fieldset :disabled="locked || busy" class="config">
+      <fieldset v-if="tab==='keys'" :disabled="locked || busy" class="config sequence">
+        <section>
+          <h2><Keyboard/>按键序列</h2>
+          <textarea v-model="role.autoKey.sequence" rows="3" aria-label="按键序列" placeholder="F1 F2 1 2 3 Q W E" spellcheck="false"></textarea>
+          <small>用空格、逗号或换行分隔单键，可重复。支持字母、数字、F1–F12、SPACE、TAB、ENTER、LEFT、NUMPAD0 等。</small>
+          <label class="line mt-2">按键间隔（ms）<input class="duration" type="number" min="10" max="60000" v-model.number="role.autoKey.intervalMs"/></label>
+          <small>每两次按下之间间隔 10 至 60000 毫秒，最后一个按键后按相同间隔重新开始。</small>
+        </section>
+      </fieldset>
+      <fieldset v-else :disabled="locked || busy" class="config">
         <section>
           <h2><Waypoints/>回点设置</h2>
           <div class="fields">
@@ -177,15 +268,16 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
         <button aria-label="删除角色" title="删除角色" :disabled="locked||busy||roles.length===1" @click="deleting=true"><Trash2/></button>
         <span role="status" class="flex-1" :class="{error}">{{message}}</span>
         <button :disabled="locked||busy" @click="run(save)"><Save/>保存配置</button>
-        <button v-if="locked" class="stop" :disabled="status(selected)==='stopping'" @click="stop(selected)"><Square/>停止任务</button>
-        <button v-else class="primary" :disabled="busy||!target" @click="run(start)"><Play/>开始回点</button>
+        <button v-if="locked" class="stop" :disabled="status(selected)==='stopping'" @click="stop(selected)"><Square/>停止{{tabs[states[selected].kind]}}</button>
+        <button v-else class="primary" :disabled="busy||!target||(tab==='return' && clicking)" @click="run(start)"><Play/>{{tab==='keys'?'开始自动按键':'开始回点'}}</button>
       </div>
+      </template>
       <section class="logs">
         <h2><ScrollText/>运行日志
-          <button v-if="state?.hasFailure" class="ml-auto stop" :disabled="previewing" @click="inspect(true)"><Image/>查看失败画面</button>
+          <button v-if="tab==='return' && state?.hasFailure" class="ml-auto stop" :disabled="previewing" @click="inspect(true)"><Image/>查看失败画面</button>
         </h2>
         <div v-for="(line,i) in [...(state?.logs || [])].reverse()" :key="i"><time>{{line.time}}</time>{{line.text}}</div>
-        <small v-if="!state?.logs.length">启动后将在这里显示当前角色的识别和操作记录。</small>
+        <small v-if="!state?.logs.length">启动后将在这里显示任务记录。</small>
       </section>
     </main>
   </div>

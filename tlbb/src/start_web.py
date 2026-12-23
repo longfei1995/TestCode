@@ -41,8 +41,8 @@ def main():
         digits = kOcr(sample, single=True)
         if not digits or digits[0][0].strip() != "107" or not kOcr(sample):
             raise RuntimeError("OCR 模型检查失败")
-    api = DesktopApi()
-    window = webview.create_window("豆子助手 · 自动回点", url=str(index), js_api=api,
+    api = DesktopApi(enableHotkeys=not checking)
+    window = webview.create_window("豆子助手", url=str(index), js_api=api,
                                    width=1080, height=780, min_size=(800, 620),
                                    background_color="#F5F7F6", hidden=checking)
     window.events.closing += api._close
@@ -52,7 +52,12 @@ def main():
         nonlocal ready
         try:
             for _ in range(30):
-                if window.evaluate_js("!!document.querySelector('.person')"):
+                if window.evaluate_js("!!document.querySelector('.person') && !!document.querySelector('nav button:enabled')"):
+                    # 仅切换隐藏页面，不注册热键、不启动任何输入任务。
+                    for tab, selector in (("click", ".hotkey"), ("keys", ".sequence textarea"), ("return", ".fields")):
+                        window.evaluate_js(f"document.querySelector('[data-task={tab}]').click()")
+                        if not window.evaluate_js(f"!!document.querySelector('{selector}')"):
+                            return
                     ready = True
                     break
                 time.sleep(0.4)
@@ -62,7 +67,7 @@ def main():
     try:
         webview.start(checkPage if checking else None, gui="edgechromium")
         if checking and not ready:
-            raise RuntimeError("桌面界面未能加载角色列表")
+            raise RuntimeError("桌面界面未能加载角色列表或切换功能页")
     finally:
         api._close()
 
