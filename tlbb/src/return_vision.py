@@ -18,6 +18,14 @@ kDialog = (0.24, 0.20, 0.76, 0.80)
 kWideDialog = (0.15, 0.1, 0.85, 0.9)
 kWorld = (0.04, 0.04, 0.96, 0.97)
 
+# 仅匹配完整状态句。单独的“开启自动战斗”是操作按钮，不能用作成功提示。
+kBattleOn = re.compile(
+    r"(?:自动战斗(?:中|已(?:经)?(?:开启|启动|开始))|正在自动战斗|"
+    r"(?:您|你)?已(?:经)?(?:开启|启动|开始|进入)了?自动战斗(?:状态|模式)?)")
+kBattleOff = re.compile(
+    r"(?:自动战斗(?:已(?:经)?(?:关闭|结束|停止)|未开启)|"
+    r"(?:您|你)?已(?:经)?(?:关闭|结束|停止|退出)了?自动战斗(?:状态|模式)?)")
+
 # 状态栏图标去边后分成 4×4 格，每格只记录平均 RGB 的高四位。
 # 顺序为黑马、鹿、仙鹤。仅作正向证据，未收录的坐骑不能据此判为步行。
 kMountColors = np.array([
@@ -105,6 +113,7 @@ class ReturnVision:
         self.focus = None
         self.mapName = None
         self.mountReason = ""
+        self.battleReason = ""
         self.expanded = set()
 
     def clip(self, box):
@@ -358,6 +367,44 @@ class ReturnVision:
             return True
         self.mountReason = "人物高度不在可靠范围内"
         return None
+
+    def battleState(self):
+        """只核对本帧中央提示或同一设置面板内的按钮。"""
+        region = self.search("自动战斗", kWideDialog if self.h >= 600 else (0, 0, 1, 1))
+        titles, buttons, signals = [], [], []
+        for raw, box in self.words(region):
+            text = normalize(raw).rstrip("!。.")
+            if text == "自动战斗设置":
+                titles.append(box)
+            elif text in ("开启自动战斗", "关闭自动战斗"):
+                buttons.append((text, box))
+            elif re.search(r"(?:该|当前)场景中?(?:无法|不能)(?:使用|开启)自动战斗", text):
+                signals.append(("受限", text, box))
+            elif (abs(box.point()[0]-self.w/2) <= self.w*0.08 and
+                  self.h*0.1 <= box.point()[1] <= self.h*0.65):
+                if kBattleOn.fullmatch(text):
+                    signals.append(("已开启", text, box))
+                elif kBattleOff.fullmatch(text):
+                    signals.append(("已关闭", text, box))
+
+        # 面板标题与按钮近乎同轴，垂直间距约为按钮文字宽度的五倍。
+        if len(titles) == len(buttons) == 1:
+            title = titles[0]
+            text, button = buttons[0]
+            if (abs(title.point()[0]-button.point()[0]) <= button.w*0.45 and
+                    3.8*button.w <= button.y-title.y <= 6.2*button.w):
+                state = "已开启" if text == "关闭自动战斗" else "已关闭"
+                signals.append((state, "设置面板显示“" + text + "”", button))
+                self.hits["战斗设置"] = title
+        states = {state for state, _, _ in signals}
+        if len(states) > 1 or len(buttons) > 1 or len(titles) > 1:
+            self.battleReason = "自动战斗提示冲突或面板不唯一"
+            return "冲突"
+        if signals:
+            state, self.battleReason, self.hits["战斗提示"] = signals[0]
+            return state
+        self.battleReason = "未识别到明确的自动战斗状态"
+        return "未确认"
 
     def travelBlocked(self):
         """在切换骑乘、恢复寻路前检查过场、战斗控制和遮挡操作的弹窗。"""

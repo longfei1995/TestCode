@@ -14,7 +14,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from game_io import GameIO, Stopped
-from return_task import ReturnTask
+from return_task import ReturnTask, RouteFailure
 from return_vision import Box, ReturnVision, Uncertain, kDialog, Panel, parseCoords
 from role_config import RoleStore, newRole, validateRole
 from task_manager import TaskManager
@@ -210,17 +210,37 @@ class VisionTest(unittest.TestCase):
 
 
 class RoleTest(unittest.TestCase):
+    def testIntervalReplacesOldRecoverySettings(self):
+        role = newRole()
+        self.assertNotIn("recoveryLimit", role)
+        self.assertNotIn("recoveryDelay", role)
+        for invalid in (0, 3601, "3", True, 2.5, None):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                validateRole(dict(role, interval=invalid))
+        with tempfile.TemporaryDirectory() as folder:
+            store = RoleStore(folder)
+            for interval in (1, 3600):
+                store.save(dict(role, interval=interval, recoveryLimit=0, recoveryDelay=15))
+                saved = RoleStore(folder).roles[role["id"]]
+                self.assertEqual(saved, dict(role, interval=interval))
+                self.assertNotIn("recovery", store.path.read_text("utf-8"))
+
     def testInvalidRoleStructure(self):
         role = newRole()
         for invalid in (dict(id=None), dict(id=12), dict(actions=None), dict(actions={}),
-                        dict(actions=dict(role["actions"], summon=None))):
+                        dict(actions=dict(role["actions"], summon=None)),
+                        dict(actions=dict(role["actions"], summon={"key": "F5"})),
+                        dict(actions=dict(role["actions"], summon={"key": "F5", "enabled": 1})),
+                        dict(actions=dict(role["actions"], battle={"key": "F13"}))):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 validateRole({**role, **invalid})
 
     def testDefaultAndSavedKeys(self):
         role = newRole()
-        self.assertEqual([role["actions"][key]["key"] for key in ("dismount", "summon")], ["F10", "F5"])
-        self.assertFalse(any(item["enabled"] for item in role["actions"].values()))
+        self.assertEqual(role["actions"], {
+            "dismount": {"key": "F10"}, "summon": {"enabled": False, "key": "F5"},
+            "battle": {"key": "L"},
+        })
         with tempfile.TemporaryDirectory() as folder:
             store = RoleStore(folder)
             role["actions"]["dismount"]["key"] = "F8"
@@ -235,7 +255,7 @@ class RoleTest(unittest.TestCase):
             store.save(second)
             self.assertEqual(len(RoleStore(folder).roles), 2)
             self.assertNotIn("hwnd", store.path.read_text("utf-8"))
-            self.assertFalse(next(iter(store.roles.values()))["actions"]["battle"]["enabled"])
+            self.assertEqual(next(iter(store.roles.values()))["actions"]["summon"]["key"], "F5")
             for key, value in (("x", 1000), ("y", -1), ("interval", 0), ("scene", "四象")):
                 with self.assertRaises(ValueError):
                     validateRole({**second, key: value})
@@ -253,6 +273,7 @@ class Replay:
         self.coords = []
         self.foreground = False
         self.mounted = False
+        self.battleReason = "自动战斗已开启"
         self.steps = ["寻路", "孟婆", "大理选项", origin, scene, "确定", "寻路", "坐标栏", "终点"]
         self.box = Box(10, 10, 30, 22)
         self.mapName = scene
@@ -283,6 +304,9 @@ class Replay:
 
     def mountState(self):
         return self.mounted
+
+    def battleState(self):
+        return "已开启" if self.actions and self.actions[-1] in ("F3", "L") else "未确认"
 
     def revive(self):
         return None
@@ -318,8 +342,8 @@ class Replay:
         self.actions.append(key)
         if key == "M":
             self.index += 1
-        elif self.index == 3:
-            self.mounted = True
+        elif key == "F10":
+            self.mounted = not self.mounted
 
     def click(self, point, double=False):
         if self.index == 1 and not double:
@@ -334,6 +358,111 @@ class Replay:
         self.coords.append(value)
 
 
+class HellReplay(Replay):
+    """首轮双击未抵达，寻路面板已收起。再次定位后才出现大理选项。"""
+    def __init__(self):
+        super().__init__("雪原")
+        self.now = 0
+        self.npcClicks = 0
+        self.panelClicks = 0
+        self.misses = 1
+        self.logs = []
+
+    def wait(self, seconds=0):
+        self.now += seconds
+
+    def report(self, text):
+        self.logs.append(text)
+
+    def position(self):
+        if self.index < 3:
+            return "地府", (20, 30)
+        return super().position()
+
+    def click(self, point, double=False):
+        if self.index == 0:
+            self.panelClicks += 1
+        if self.index == 1:
+            if not double:
+                raise AssertionError("未双击孟婆")
+            self.npcClicks += 1
+            if self.npcClicks <= self.misses:
+                self.index = 0
+                return
+        super().click(point, double)
+
+
+class MengpoTest(unittest.TestCase):
+    def setUp(self):
+        self.io = HellReplay()
+        self.task = ReturnTask(newRole(), self.io)
+        clock = patch("return_task.time.monotonic", side_effect=lambda: self.io.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def testStallReopensPanelAndFinishes(self):
+        self.task.cycle()
+        self.assertEqual((self.io.npcClicks, self.io.panelClicks), (2, 2))
+        self.assertGreaterEqual(self.io.now, 12)
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.actions, ["F10", "M", "F10", "L"])
+
+    def testReplanAfterLocalRetries(self):
+        self.io.misses = 3
+        self.task.cycle()
+        self.assertEqual(self.io.npcClicks, 4)
+        self.assertTrue(any("20 秒后重新定位" in line for line in self.io.logs))
+        self.assertTrue(self.task.completed)
+
+    def testWalkingLongerThanOldTimeout(self):
+        def position():
+            if self.io.now >= 25 and self.io.index == 0:
+                self.io.index = 2
+            return ("地府", (20, int(self.io.now))) if self.io.index < 3 else ("大理", None)
+        self.io.position = position
+        self.task.leaveHell()
+        self.assertEqual(self.io.npcClicks, 1)
+        self.assertFalse(self.io.foreground)
+
+    def testDialogAlreadyVisible(self):
+        self.io.index = 2
+        self.task.leaveHell()
+        self.assertEqual(self.io.index, 3)
+        self.assertEqual((self.io.panelClicks, self.io.npcClicks), (0, 0))
+
+    def testResumeDuringReopenCancelsDoubleClick(self):
+        self.io.position = lambda: ("地府", (20+self.io.panelClicks, 30))
+        self.assertFalse(self.task.seekMengpo((20, 30)))
+        self.assertEqual((self.io.panelClicks, self.io.npcClicks), (1, 0))
+
+    def testControlDefersNpcRetry(self):
+        self.io.travelBlocked = lambda: self.io.now < 22
+        self.task.leaveHell()
+        self.assertGreaterEqual(self.io.now, 22)
+        self.assertEqual(self.io.npcClicks, 2)
+
+    def testMissingCoordinatesCannotTriggerDoubleClick(self):
+        self.io.position = lambda: ("地府", None)
+        with self.assertRaisesRegex(RouteFailure, "寻找孟婆超时"):
+            self.task.watchTravel(mengpo=True)
+        self.assertEqual(self.io.npcClicks, 0)
+
+    def testAmbiguousTargetIsNeverRetried(self):
+        self.io.npc = Mock(side_effect=Uncertain("检测到多个孟婆"))
+        with self.assertRaisesRegex(Uncertain, "多个孟婆"):
+            self.task.cycle()
+        self.io.npc.assert_called_once()
+        self.assertEqual(self.io.npcClicks, 0)
+
+    def testMissingNpcRecoversWithoutTogglingPanel(self):
+        self.io.index = 1
+        self.io.misses = 0
+        self.io.npc = lambda: self.io.box if self.io.now >= 15 else None
+        self.task.cycle()
+        self.assertEqual((self.io.panelClicks, self.io.npcClicks), (0, 1))
+        self.assertTrue(self.task.completed)
+
+
 class FlowTest(unittest.TestCase):
     def testStartFromOtherMaps(self):
         for origin in ("苏州", "洛阳", "大理", "光明殿", "大理寺", "地府入口", "苗人洞"):
@@ -342,7 +471,7 @@ class FlowTest(unittest.TestCase):
                 io = Replay("雪原", origin)
                 io.index = 3
                 ReturnTask(role, io).cycle()
-                self.assertEqual(io.actions, [role["actions"]["dismount"]["key"], "M"])
+                self.assertEqual(io.actions, ["F10", "M", "F10", "L"])
                 self.assertEqual(io.coords, [107, 109])
                 self.assertEqual(io.index, 8)
 
@@ -354,19 +483,20 @@ class FlowTest(unittest.TestCase):
         task = ReturnTask(role, io)
         task.cycle()
         self.assertEqual(io.coords, [107, 109])
-        self.assertEqual(io.actions, [])
+        self.assertEqual(io.actions, ["L"])
         io.index = 6  # 到点后在本图走动，不重复寻路
         task.cycle()
         self.assertEqual(io.index, 6)
+        self.assertEqual(io.actions, ["L"])
         io.index = 3  # 离开目标地图，重新回点
         io.coords.clear()
         task.cycle()
-        self.assertIn("M", io.actions)
+        self.assertEqual(io.actions, ["L", "F10", "M", "F10", "L"])
         self.assertEqual(io.index, 8)
 
     def testStartAtDestination(self):
         role = newRole()
-        role["actions"]["battle"] = {"enabled": True, "key": "F3"}
+        role["actions"]["battle"]["key"] = "F3"
         io = Replay("雪原")
         io.index = 8
         task = ReturnTask(role, io)
@@ -383,21 +513,21 @@ class FlowTest(unittest.TestCase):
         io.position = Mock(side_effect=[("苏州", (10, 20)), ("雪原", (15, 28))])
         task.cycle()
         self.assertTrue(task.completed)
-        self.assertEqual(io.actions, [])
+        self.assertEqual(io.actions, ["L"])
 
     def testUnknownOriginBlocksInput(self):
         io = Replay("雪原")
         io.position = lambda: (None, None)
-        with self.assertRaisesRegex(Uncertain, "地图名无法确认"):
-            ReturnTask(newRole(), io).cycle()
+        with self.assertRaisesRegex(RouteFailure, "地图名无法确认"):
+            ReturnTask(newRole(), io).routeOnce(recovering=False)
         self.assertEqual((io.actions, io.index), ([], 0))
 
     def testNoToggleOrScrollWhenNpcIsMissing(self):
         io = Replay("雪原")
         io.index = 1
         io.npc = lambda: None
-        with self.assertRaisesRegex(Uncertain, "寻找孟婆"):
-            ReturnTask(newRole(), io).cycle()
+        with self.assertRaisesRegex(RouteFailure, "寻找孟婆"):
+            ReturnTask(newRole(), io).routeOnce(recovering=False)
         self.assertEqual(io.index, 1)
         self.assertFalse(io.foreground)
 
@@ -421,18 +551,18 @@ class FlowTest(unittest.TestCase):
         for scene in ("雪原", "苗人洞"):
             role = newRole()
             role["scene"] = scene
-            role["actions"]["battle"] = {"enabled": True, "key": "F3"}
+            role["actions"]["battle"]["key"] = "F3"
             io = Replay(scene)
             task = ReturnTask(role, io)
             task.cycle()
             task.cycle()
             self.assertEqual(io.coords, [107, 109])
-            self.assertEqual(io.actions, [role["actions"]["dismount"]["key"], "M", "F3"])
+            self.assertEqual(io.actions, ["F10", "M", "F10", "F3"])
+            self.assertTrue(task.completed)
 
     def testMissingEvidence(self):
         io = Replay("雪原")
         role = newRole()
-        role["actions"]["battle"]["enabled"] = True
         io.position = lambda: ("雪原", None)
         task = ReturnTask(role, io)
         with patch("return_task.time.monotonic", side_effect=[0, 101]):
@@ -478,6 +608,40 @@ class FlowTest(unittest.TestCase):
             manager.shutdown()
         self.assertEqual(executed, [])
         self.assertFalse(manager.workers)
+
+    def testCooldownReleasesInputAndCanStop(self):
+        cooling = threading.Event()
+        closed = threading.Event()
+
+        class FakeIO(GameIO):
+            def wait(self, seconds=0):
+                if seconds == 600:
+                    cooling.set()
+                super().wait(seconds)
+
+            def close(self):
+                closed.set()
+
+        class FailedRoute(ReturnTask):
+            def routeOnce(self, recovering):
+                with self.io.exclusive():
+                    raise RouteFailure("寻路超时")
+
+        manager = TaskManager(FakeIO, FailedRoute)
+        role = dict(newRole(), interval=600)
+        try:
+            manager.start(role, 1, 12)
+            self.assertTrue(cooling.wait(2))
+            self.assertTrue(manager.inputLock.acquire(timeout=1))
+            manager.inputLock.release()
+            self.assertIn("600 秒后", manager.snapshot()[role["id"]]["step"])
+            with self.assertRaises(ValueError):
+                manager.start(newRole("乙"), 1, 12)
+            manager.stop(role["id"])
+            self.assertTrue(closed.wait(2))
+        finally:
+            manager.shutdown()
+        self.assertEqual(manager.snapshot()[role["id"]]["status"], "idle")
 
     def testFailureImageLifetime(self):
         class FailedTask(ReturnTask):

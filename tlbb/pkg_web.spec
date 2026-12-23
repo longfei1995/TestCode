@@ -3,8 +3,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
 datas = [
     ('web/dist', 'web'),
-    ('res/icon.ico', '.'),
-    ('res/version_history.txt', '.'),
+    ('version_history.txt', '.'),
 ]
 datas += collect_data_files('rapidocr_onnxruntime')
 analysis = Analysis(
@@ -17,5 +16,5 @@ analysis = Analysis(
 )
 pyz = PYZ(analysis.pure)
 exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name='DouziAssistant',
-          console=False, icon='res/icon.ico', upx=False)
+          console=False, icon='icon.ico', upx=False)
 coll = COLLECT(exe, analysis.binaries, analysis.datas, name='DouziAssistant', upx=False)

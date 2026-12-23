@@ -15,7 +15,7 @@ def render(view, failure=False):
         cv2.rectangle(image, box.point(0, 0), box.point(1, 1), color, 1)
     for name, box in view.hits.items():
         cv2.rectangle(image, box.point(0, 0), box.point(1, 1), (98, 244, 92), 2)
-        if name not in ("地图", "坐标", "对话标题", "人物名", "坐骑状态"):
+        if name not in ("地图", "坐标", "对话标题", "人物名", "坐骑状态", "战斗设置", "战斗提示"):
             cv2.circle(image, box.point(), 3, red, -1)
     if failure and view.focus:
         box = view.focus
@@ -42,7 +42,8 @@ def previewShot(shot):
     view = ReturnVision(shot.image)
     scene, pos = view.position()
     mount = {True: "骑乘", False: "步行", None: "坐骑未确认"}[view.mountState()]
-    text = f"{view.mapName or '地图未确认'} · {pos or '坐标未确认'} · {mount}"
+    battle = view.battleState()
+    text = f"{view.mapName or '地图未确认'} · {pos or '坐标未确认'} · {mount} · 自动战斗{battle}"
     try:
         panel = view.panel()
         if panel:
@@ -55,7 +56,7 @@ def previewShot(shot):
             info = "寻路入口与坐标栏未确认"
     except Uncertain as exc:
         info = str(exc)
-    detail = f"{shot.source} · {view.w}×{view.h} · {view.mountReason} · {info}"
+    detail = f"{shot.source} · {view.w}×{view.h} · {view.mountReason} · {view.battleReason} · {info}"
     return encodePreview(render(view), text, detail)
 
 

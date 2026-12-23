@@ -52,15 +52,26 @@ class ConfigTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             old = newRole()
             old.pop("autoKey")
+            old["actions"] = {
+                "dismount": {"key": "F8", "enabled": False},
+                "summon": {"key": "F4", "enabled": True},
+                "battle": {"key": "K", "enabled": False},
+            }
             path = Path(folder) / "roles.yaml"
             path.write_text(yaml.safe_dump([old]), encoding="utf-8")
             store = RoleStore(folder)
             role = store.roles[old["id"]]
             self.assertEqual(role["autoKey"], dict(sequence="", intervalMs=300))
+            self.assertEqual(role["actions"], {
+                "dismount": {"key": "F8"}, "summon": {"key": "F4", "enabled": True},
+                "battle": {"key": "K"},
+            })
+            self.assertEqual(yaml.safe_load(path.read_text(encoding="utf-8")), [old])
             role["autoKey"] = dict(sequence="q, q 2", intervalMs=135)
             store.save(role)
             second = store.save(newRole("乙"))
             rows = RoleStore(folder).roles
+            self.assertEqual(rows[role["id"]]["actions"], role["actions"])
             self.assertEqual(rows[role["id"]]["autoKey"], dict(sequence="Q Q 2", intervalMs=135))
             self.assertEqual(rows[second["id"]]["autoKey"]["sequence"], "")
 

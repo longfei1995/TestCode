@@ -20,9 +20,9 @@ def newRole(name="角色 1"):
         "x": 107, "y": 109, "interval": 20, "revive": False,
         "autoKey": kDefaultAutoKey.copy(),
         "actions": {
-            "dismount": {"enabled": False, "key": "F10"},
+            "dismount": {"key": "F10"},
             "summon": {"enabled": False, "key": "F5"},
-            "battle": {"enabled": False, "key": "L"},
+            "battle": {"key": "L"},
         },
     }
 
@@ -44,7 +44,8 @@ def validateRole(data):
     for key, low, high in (("x", 0, 999), ("y", 0, 999), ("interval", 1, 3600)):
         value = data.get(key)
         if type(value) is not int or not low <= value <= high:
-            raise ValueError(f"{key} 必须是 {low} 到 {high} 之间的整数")
+            name = "检查间隔" if key == "interval" else key
+            raise ValueError(f"{name} 必须是 {low} 到 {high} 之间的整数")
         role[key] = value
     role["autoKey"] = validateAutoKey(data.get("autoKey", kDefaultAutoKey))
     role["actions"] = {}
@@ -53,10 +54,14 @@ def validateRole(data):
         raise ValueError("到点动作配置无效")
     for action in kActions:
         item = actions.get(action)
-        if (not isinstance(item, dict) or item.get("key") not in kKeys
-                or type(item.get("enabled")) is not bool):
+        if not isinstance(item, dict) or item.get("key") not in kKeys:
             raise ValueError("请检查到点按键，仅支持 F1–F12、字母或数字")
-        role["actions"][action] = dict(key=item["key"], enabled=item["enabled"])
+        # 旧档案中的下马和开战开关不再生效，保留用户键位。
+        role["actions"][action] = dict(key=item["key"])
+        if action == "summon":
+            if type(item.get("enabled")) is not bool:
+                raise ValueError("请检查召唤宠物开关")
+            role["actions"][action]["enabled"] = item["enabled"]
     return role
 
 

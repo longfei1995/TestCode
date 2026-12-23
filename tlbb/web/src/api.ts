@@ -1,4 +1,9 @@
-export type Action = 'dismount' | 'summon' | 'battle'
+interface ArrivalActions {
+  dismount: {key: string}
+  summon: {key: string, enabled: boolean}
+  battle: {key: string}
+}
+export type Action = keyof ArrivalActions
 export type TaskKind = 'return' | 'keys' | 'click'
 export interface ClickConfig {
   button: 'left' | 'right'
@@ -15,7 +20,7 @@ export interface Role {
   interval: number
   revive: boolean
   autoKey: {sequence: string, intervalMs: number}
-  actions: Record<Action, {enabled: boolean, key: string}>
+  actions: ArrivalActions
 }
 export interface GameWindow {
   hwnd: number

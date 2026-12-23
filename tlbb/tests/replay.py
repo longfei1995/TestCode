@@ -21,6 +21,7 @@ def recognize(path, mountOnly=False):
     result = dict(坐骑=mount, 坐骑依据=view.mountReason, 尺寸=list(image.shape[1::-1]))
     if mountOnly:
         return result
+    result.update(自动战斗=view.battleState(), 战斗依据=view.battleReason)
     _, pos = view.position()
     result.update(地图=view.mapName, 坐标=pos)
     panel = view.panel()

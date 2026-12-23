@@ -9,19 +9,13 @@ def getBasePath():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-kBaseDir = getBasePath()
-if getattr(sys, 'frozen', False):
-    kResDir = kBaseDir
-else:
-    kResDir = os.path.normpath(os.path.join(kBaseDir, "..", "res"))
-
-
 def getWebConfigDir():
     """可写档案与只读发布资源分开。"""
     return os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "DouziAssistant")
 
 
 def getWebIndex():
+    baseDir = getBasePath()
     if getattr(sys, "frozen", False):
-        return os.path.join(kResDir, "web", "index.html")
-    return os.path.normpath(os.path.join(kBaseDir, "..", "web", "dist", "index.html"))
+        return os.path.join(baseDir, "web", "index.html")
+    return os.path.normpath(os.path.join(baseDir, "..", "web", "dist", "index.html"))

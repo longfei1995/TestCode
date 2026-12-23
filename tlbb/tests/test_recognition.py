@@ -26,6 +26,38 @@ def form(scale=1, filled=False, label="移动"):
 
 
 class RecognitionTest(unittest.TestCase):
+    def battleScreen(self, lines, size=(1024, 768)):
+        image = Image.new("RGB", size, "#252531")
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.truetype("msyh.ttc", 16)
+        for x, y, text in lines:
+            draw.text((x, y), text, font=font, fill="gold", anchor="mm")
+        return ReturnVision(np.array(image)[:, :, ::-1])
+
+    def testBattleMessages(self):
+        for text, expected in (("自动战斗已开启", "已开启"), ("正在自动战斗", "已开启"),
+                               ("自动战斗已关闭", "已关闭"), ("已退出自动战斗状态", "已关闭"),
+                               ("该场景中无法使用自动战斗", "受限"),
+                               ("开启自动战斗", "未确认"), ("关闭自动战斗", "未确认"),
+                               ("自动战斗", "未确认"), ("战斗中", "未确认"),
+                               ("无法开启自动战斗", "未确认"), ("自动战斗已开启吗", "未确认")):
+            with self.subTest(text=text):
+                self.assertEqual(self.battleScreen([(512, 236, text)]).battleState(), expected)
+
+    def testBattleButtonsNeedAlignedTitle(self):
+        for text, expected in (("开启自动战斗", "已关闭"), ("关闭自动战斗", "已开启")):
+            view = self.battleScreen([(382, 125, "自动战斗设置"), (390, 600, text)])
+            self.assertEqual(view.battleState(), expected)
+            self.assertIn("战斗提示", view.hits)
+        view = self.battleScreen([(382, 125, "自动战斗设置"), (580, 600, "关闭自动战斗")])
+        self.assertEqual(view.battleState(), "未确认")
+
+    def testConflictingOrOffCenterBattleText(self):
+        view = self.battleScreen([(512, 180, "自动战斗已开启"), (512, 236, "自动战斗已关闭")])
+        self.assertEqual(view.battleState(), "冲突")
+        view = self.battleScreen([(275, 280, "自动战斗已开启"), (512, 630, "自动战斗已开启")])
+        self.assertEqual(view.battleState(), "未确认")
+
     def testSyntheticScreens(self):
         for w, h, scale in ((1024, 768, 1), (1280, 720, 1.25), (1920, 1080, 1.5)):
             for scene in ("雪原", "苗人洞", "地府"):

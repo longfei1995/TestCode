@@ -1,5 +1,0 @@
-从仓库根目录运行，需先安装 requirements_web.txt 和 tlbb/web 的依赖。
-pnpm --dir tlbb/web run build
-Set-Location tlbb
-python -m PyInstaller --clean pkg_web.spec
-发布时保留 dist/DouziAssistant 完整目录。自检和验证步骤见 README_WEB.md。

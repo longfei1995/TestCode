@@ -260,16 +260,20 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
           </div>
           <label class="line">检查间隔（秒）<input class="short" type="number" v-model.number="role.interval" min="1" max="3600"/></label>
           <label class="line">死亡后立即起身<input type="checkbox" role="switch" v-model="role.revive"/></label>
+          <small class="block mt-2">寻路失败后按检查间隔持续重试。到点后按同一间隔检查战斗状态。</small>
         </section>
         <section>
           <h2><SlidersHorizontal/>到点动作</h2>
           <div class="line action" v-for="(name,id) in actionNames" :key="id">
-            <label class="flex items-center gap-2"><input type="checkbox" role="switch" v-model="role.actions[id].enabled"/>{{name}}</label>
-            <select class="short" :aria-label="name+'按键'" v-model="role.actions[id].key">
+            <label v-if="id==='summon'" class="flex items-center gap-2">
+              {{name}}<input type="checkbox" role="switch" v-model="role.actions.summon.enabled"/>
+            </label>
+            <label v-else :for="'key-'+id">{{name}}</label>
+            <select class="short" :id="'key-'+id" :aria-label="name+'按键'" v-model="role.actions[id].key">
               <option v-for="k in keys" :key="k">{{k}}</option>
             </select>
           </div>
-          <small class="block mt-3">下马键也用于上马。请用识别预览核对骑乘和步行状态。途中落马后若仍在移动，将继续步行。</small>
+          <small class="block mt-3">上下马共用一个键。到点后自动判断是否需要下马，连续确认自动战斗已开启才算回点完成。</small>
         </section>
       </fieldset>
       <div class="toolbar flex gap-2 items-center">

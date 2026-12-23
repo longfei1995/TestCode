@@ -10,7 +10,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from return_task import RestartRoute, ReturnTask
+from game_io import Stopped
+from return_task import RestartRoute, ReturnTask, RouteFailure
 from return_vision import Box, ReturnVision, Uncertain, kMountBgr
 from role_config import newRole
 
@@ -111,6 +112,10 @@ class TravelIO:
         self.logs = []
         self.toggle = True
         self.mapName = "雪原"
+        self.battleReason = "模拟提示"
+
+    def battleState(self):
+        return "已开启" if "L" in self.keys else "未确认"
 
     def report(self, text):
         self.logs.append(text)
@@ -139,7 +144,7 @@ class TravelIO:
 
     def key(self, key):
         self.keys.append(key)
-        if self.toggle:
+        if self.toggle and key == "F10":
             self.mounted = not self.mounted
 
     def revive(self):
@@ -152,11 +157,309 @@ class TravelIO:
         self.here = ("地府", (2, 3))
 
 
+class BattleTest(unittest.TestCase):
+    def setUp(self):
+        self.io = TravelIO()
+        self.role = newRole()
+        self.task = ReturnTask(self.role, self.io)
+        self.io.here = self.task.scene, self.task.target
+        clock = patch("return_task.time.monotonic", side_effect=lambda: self.io.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def assertPaused(self, keys):
+        with self.assertRaises(Uncertain):
+            self.task.cycle()
+        self.assertFalse(self.task.completed)
+        self.assertFalse(any("回点完成" in msg for msg in self.io.logs))
+        self.assertEqual(self.io.keys, keys)
+
+    def testBattleForcesDismountBeforeSummon(self):
+        self.role["actions"]["summon"]["enabled"] = True
+        self.task.cycle()
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "F5", "L"])
+
+    def testMonitorRestartsBattleWithoutSummoningAgain(self):
+        self.role["actions"]["summon"]["enabled"] = True
+        self.task.cycle()
+        self.io.battleState = lambda: "已开启" if self.io.keys.count("L") == 2 else "已关闭"
+        self.task.cycle()
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "F5", "L", "L"])
+
+    def testMonitorOnlyReturnsAfterConfirmedOff(self):
+        self.task.cycle()
+        target = self.io.here
+        self.io.here = ("雪原", (12, 35))
+        self.task.sendDestination = Mock(side_effect=lambda: setattr(self.io, "here", target))
+        self.task.cycle()
+        self.task.sendDestination.assert_not_called()
+        self.io.battleState = lambda: "已开启" if self.io.keys.count("L") == 2 else "已关闭"
+        self.task.cycle()
+        self.task.sendDestination.assert_called_once()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "L", "L"])
+
+    def testMonitorIgnoresUnknownOrSingleOff(self):
+        self.task.cycle()
+        self.io.battleState = Mock(side_effect=["未确认", "已关闭", "已开启"])
+        self.task.cycle()
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "L"])
+
+    def testMonitorCannotToggleIfEvidenceDisappears(self):
+        self.task.cycle()
+        self.io.battleState = Mock(side_effect=["已关闭", "已关闭", "未确认"])
+        with self.assertRaisesRegex(Uncertain, "无法复核"):
+            self.task.cycle()
+        self.assertFalse(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "L"])
+
+    def testObscuredMountRecoversBeforeBattle(self):
+        self.io.mountState = lambda: None if self.io.now < 3 else False
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["L"])
+
+    def testUnknownOrFailedMountBlocksBattle(self):
+        self.io.mounted = None
+        self.assertPaused([])
+        self.io.mounted = True
+        self.io.toggle = False
+        self.assertPaused(["F10", "F10"])
+
+    def testMountChangesAfterSummon(self):
+        self.role["actions"]["summon"]["enabled"] = True
+        self.io.mountState = lambda: "F5" in self.io.keys
+        self.assertPaused(["F5"])
+
+    def testAlreadyOnDoesNotToggle(self):
+        self.io.mounted = False
+        self.io.battleState = lambda: "已开启"
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, [])
+
+    def testUnknownAfterPressNeverTogglesAgain(self):
+        self.io.battleState = lambda: "未确认"
+        self.assertPaused(["F10", "L"])
+
+    def testBriefMessageCapturedBeforeSlowOcr(self):
+        def press(key):
+            self.io.keys.append(key)
+            self.io.pressedAt = self.io.now
+
+        def capture(front=False):
+            view = Mock(wraps=self.io)
+            view.mapName = "雪原"
+            visible = "L" in self.io.keys and self.io.now - self.io.pressedAt < 0.5
+            def read():
+                self.io.wait(1)
+                return "已开启" if visible else "未确认"
+            view.battleState = read
+            view.battleReason = "短暂提示"
+            return view
+
+        self.io.mounted = False
+        self.io.see = capture
+        self.io.key = press
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["L"])
+
+    def testOffDisappearsBeforeRetry(self):
+        self.io.mounted = False
+        self.io.battleState = lambda: "已关闭" if self.io.now < 4.3 else "未确认"
+        self.assertPaused(["L"])
+
+    def testSlowOcrStillRechecksDelayedStatus(self):
+        states = iter(["未确认", "未确认", "未确认", "已开启", "已开启"])
+        def read():
+            self.io.wait(4)
+            return next(states)
+
+        self.io.battleState = read
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "L"])
+
+    def testSinglePositiveIsNotEnough(self):
+        states = iter(["未确认", "已开启", "未确认"])
+        self.io.battleState = lambda: next(states, "已关闭")
+        self.assertPaused(["F10", "L"])
+
+    def testDelayedSuccessAndChasingOnSameMap(self):
+        states = iter(["已关闭", "已关闭", "已关闭", "未确认", "已开启", "已开启"])
+        self.io.battleState = lambda: next(states)
+        self.io.position = lambda: ("雪原", (10, 11)) if "L" in self.io.keys else self.io.here
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "L"])
+
+    def testRecheckAndRetryOnlyWhenOff(self):
+        self.io.battleState = lambda: "已开启" if self.io.keys.count("L") == 2 else "已关闭"
+        self.io.mountState = lambda: self.io.keys == ["L"]
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["L", "F10", "L"])
+
+    def testTwoFailedAttemptsPause(self):
+        self.io.battleState = lambda: "已关闭"
+        self.assertPaused(["F10", "L", "L"])
+
+    def testMapChangeAfterPress(self):
+        self.io.position = lambda: ("苏州", (10, 11)) if "L" in self.io.keys else self.io.here
+        self.assertPaused(["F10", "L"])
+
+    def testDeathAfterPress(self):
+        self.io.revive = lambda: "L" in self.io.keys
+        self.assertPaused(["F10", "L"])
+
+    def testContradictoryBattleAndMount(self):
+        self.io.mountState = lambda: "L" in self.io.keys
+        self.assertPaused(["L"])
+
+    def testBlockedOrConflictingStatusStopsBeforeKey(self):
+        self.io.mounted = False
+        for state in ("受限", "冲突"):
+            self.io.battleState = lambda: state
+            self.assertPaused([])
+
+
+class RecoveryTest(unittest.TestCase):
+    def setUp(self):
+        self.io = TravelIO()
+        self.role = dict(newRole(), interval=7)
+        self.task = ReturnTask(self.role, self.io)
+        self.end = self.task.scene, self.task.target
+        clock = patch("return_task.time.monotonic", side_effect=lambda: self.io.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def testReplanFromNewMapAfterCooldown(self):
+        self.task.navigate = Mock(side_effect=RouteFailure("多次重新寻路后仍停滞"))
+        wait = self.io.wait
+        def moveDuringWait(seconds=0):
+            if seconds == 7:
+                self.io.here = ("大理", (1, 2))
+            wait(seconds)
+        self.io.wait = moveDuringWait
+        self.task.goToMap = Mock(side_effect=lambda origin: setattr(self.io, "here", self.end))
+        self.task.cycle()
+        self.task.goToMap.assert_called_once_with("大理")
+        self.task.navigate.assert_called_once()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "L"])
+
+    def testArrivalDuringCooldownSkipsRoute(self):
+        def arrive():
+            self.io.here = self.end
+            raise RouteFailure("等待超时")
+        self.task.navigate = Mock(side_effect=arrive)
+        self.task.cycle()
+        self.task.navigate.assert_called_once()
+        self.assertTrue(self.task.completed)
+        self.assertGreaterEqual(self.io.now, 7)
+
+    def testStillWalkingAfterCooldownDoesNotReissue(self):
+        self.task.navigate = Mock(side_effect=RouteFailure("寻路超时"))
+        self.io.position = lambda: ("雪原", (int(2*self.io.now), 17)) if self.io.now < 14 else self.end
+        self.task.cycle()
+        self.task.navigate.assert_called_once()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "L"])
+
+    def testDisabledRevivePausesWithoutRetry(self):
+        def die():
+            self.io.dead = True
+            self.task.see(beforeInput=True)
+        self.task.navigate = Mock(side_effect=die)
+        with self.assertRaisesRegex(Uncertain, "未开启死亡后立即起身"):
+            self.task.cycle()
+        self.task.navigate.assert_called_once()
+        self.assertTrue(self.io.dead)
+        self.assertEqual(self.io.now, 0)
+
+    def testPersistentRouteFailuresEventuallyReachTarget(self):
+        def navigate():
+            if self.task.navigate.call_count <= 25:
+                raise RouteFailure("寻路失败")
+            self.io.here = self.end
+            self.task.verifyArrival()
+        self.task.navigate = Mock(side_effect=navigate)
+        self.task.cycle()
+        self.assertEqual(self.task.navigate.call_count, 26)
+        self.assertEqual(sum("7 秒后重新定位" in line for line in self.io.logs), 25)
+        self.assertFalse(self.task.inTrip)
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "L"])
+
+    def testSingleIntervalForRecoveryAndMonitoring(self):
+        self.role["interval"] = 13
+        self.task.routeOnce = Mock(side_effect=[RouteFailure("超时"), None, None])
+        waits = []
+        def stopAfterMonitoring(seconds=0):
+            if seconds:
+                waits.append(seconds)
+                if len(waits) == 3:
+                    raise Stopped()
+        self.io.wait = stopAfterMonitoring
+        with self.assertRaises(Stopped):
+            self.task.run()
+        self.assertEqual(waits, [13, 13, 13])
+        self.assertEqual([call.args[0] for call in self.task.routeOnce.call_args_list], [False, True, False])
+
+    def testStopDuringCooldown(self):
+        self.task.navigate = Mock(side_effect=RouteFailure("寻路失败"))
+        def cancel(seconds=0):
+            self.assertEqual(seconds, 7)
+            self.assertFalse(self.task.inTrip)
+            raise Stopped()
+        self.io.wait = cancel
+        with self.assertRaises(Stopped):
+            self.task.cycle()
+        self.task.navigate.assert_called_once()
+        self.assertEqual(self.io.keys, [])
+
+    def testRepeatedDeathsReviveBeforeCooldownUntilSuccess(self):
+        self.role["revive"] = True
+        self.io.here = ("大理", (1, 2))
+        def die(origin):
+            if self.task.goToMap.call_count == 9:
+                self.io.here = self.end
+                return
+            self.io.dead = True
+            self.task.see(beforeInput=True)
+        self.task.goToMap = Mock(side_effect=die)
+        wait = self.io.wait
+        def verifyCooldown(seconds=0):
+            if seconds == 7:
+                self.assertFalse(self.io.dead)
+                self.assertEqual(self.io.here[0], "地府")
+            wait(seconds)
+        self.io.wait = verifyCooldown
+        self.task.cycle()
+        self.assertEqual(self.task.goToMap.call_count, 9)
+        self.assertEqual(sum("7 秒后" in line for line in self.io.logs), 8)
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "L"])
+
+    def testUnsafeInputCannotBeRetried(self):
+        self.task.navigate = Mock(side_effect=Uncertain("窗口位置变化"))
+        with self.assertRaisesRegex(Uncertain, "窗口位置变化"):
+            self.task.cycle()
+        self.task.navigate.assert_called_once()
+        self.assertEqual(self.io.now, 0)
+
+
 class TravelTest(unittest.TestCase):
     def setUp(self):
         self.io = TravelIO()
         self.role = newRole()
-        self.role["actions"]["dismount"]["enabled"] = True
         self.key = self.role["actions"]["dismount"]["key"]
         self.task = ReturnTask(self.role, self.io)
         self.end = (self.task.scene, self.task.target)
@@ -170,7 +473,7 @@ class TravelTest(unittest.TestCase):
         self.io.position = lambda: ("雪原", (int(self.io.now), 17)) if self.io.now < 20 else self.end
         self.task.verifyArrival()
         self.task.finish()
-        self.assertEqual(self.io.keys, [])
+        self.assertEqual(self.io.keys, ["L"])
         self.assertTrue(any("落马" in line for line in self.io.logs))
 
     def testLocalRemountAndResume(self):
@@ -185,7 +488,7 @@ class TravelTest(unittest.TestCase):
         self.assertEqual(self.io.keys, [self.key])
         self.assertTrue(self.io.mounted)
         self.task.finish()
-        self.assertEqual(self.io.keys, [self.key, self.key])
+        self.assertEqual(self.io.keys, [self.key, self.key, "L"])
         self.assertFalse(self.io.mounted)
 
     def testWorldRecovery(self):
@@ -292,7 +595,7 @@ class TravelTest(unittest.TestCase):
         self.task.navigate = Mock(side_effect=navigate)
         self.task.cycle()
         self.assertEqual(self.task.goToMap.call_count, 2)
-        self.assertEqual(self.io.keys, [self.key])
+        self.assertEqual(self.io.keys, [self.key, "L"])
 
     def testWaitForManualReviveBeforeStarting(self):
         self.io.dead = True
@@ -315,8 +618,6 @@ class TravelTest(unittest.TestCase):
         self.io.here = self.end
         self.io.dead = True
         self.io.healthScale = lambda: 1
-        self.role["actions"]["dismount"]["enabled"] = False
-        self.role["actions"]["battle"]["enabled"] = True
         with self.assertRaisesRegex(Uncertain, "途中死亡"):
             self.task.finish()
         self.assertEqual(self.io.keys, [])
