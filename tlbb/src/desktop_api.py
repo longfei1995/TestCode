@@ -2,9 +2,8 @@
 from threading import Lock
 
 from mouse_clicker import ClickHotkeys
-from auto_key import parseSequence
 from vision_preview import previewShot
-from role_config import RoleStore, kKeys, newRole
+from role_config import RoleStore, kKeys, newRole, validateRole
 from task_manager import TaskManager
 from window_capture import WindowCapture, listWindows
 
@@ -45,26 +44,31 @@ class DesktopApi:
 
     def save(self, data):
         with self._lock, self._tasks.lock:
-            if data["id"] not in self._store.roles or data["id"] in self._tasks.workers:
+            role = validateRole(data)
+            if role["id"] not in self._store.roles or role["id"] in self._tasks.workers:
                 raise ValueError("请先停止该角色再保存配置")
-            return self._store.save(data)
+            return self._store.save(role)
 
     def start(self, data, hwnd, pid):
-        return self._startRole(data, hwnd, pid, self._tasks.start)
+        return self._startRole(data, hwnd, pid, "return")
 
     def startAutoKey(self, data, hwnd, pid):
-        if not parseSequence(data["autoKey"]["sequence"]):
-            raise ValueError("请输入按键序列")
-        return self._startRole(data, hwnd, pid, self._tasks.startAutoKey)
+        return self._startRole(data, hwnd, pid, "keys")
 
-    def _startRole(self, data, hwnd, pid, startTask):
-        self._binding(hwnd, pid)
-        role = self.save(data)
-        with self._lock:
+    def _startRole(self, data, hwnd, pid, kind):
+        role = validateRole(data)
+        if kind == "keys" and not role["autoKey"]["sequence"]:
+            raise ValueError("请输入按键序列")
+        # 互斥检查、保存和启动之间不能插入其他角色操作或连点热键。
+        with self._lock, self._tasks.lock:
+            self._binding(hwnd, pid)
             if role["id"] not in self._store.roles:
                 raise ValueError("角色已被删除")
+            self._tasks.checkStart(kind, role["id"], hwnd)
+            self._store.save(role)
+            startTask = self._tasks.startAutoKey if kind == "keys" else self._tasks.start
             startTask(role, hwnd, pid)
-        return self.status()
+            return self.status()
 
     def saveClickConfig(self, data):
         with self._lock:

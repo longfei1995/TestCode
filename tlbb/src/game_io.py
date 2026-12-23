@@ -97,8 +97,10 @@ class GameIO:
 
     def key(self, key):
         self.check()
-        if not self.keyboard.pressKey(key, self.hwnd):
-            raise Uncertain("无法发送按键 " + key)
+        try:
+            self.keyboard.tapKey(key, self.hwnd, self.stop, 0.1)
+        except win32api.error as exc:
+            raise Uncertain("无法发送按键 " + key) from exc
 
     def click(self, point, double=False):
         self.check()
@@ -130,6 +132,8 @@ class GameIO:
             self.check()
             if win32api.GetCursorPos() != screen:
                 raise Uncertain("鼠标已移动")
+            if win32gui.GetAncestor(win32gui.WindowFromPoint(screen), 2) != self.hwnd:
+                raise Uncertain("目标被其他窗口遮挡")
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
             try:
                 self.wait(0.055)
@@ -145,8 +149,11 @@ class GameIO:
             self.key("BACKSPACE")
         for digit in str(value):
             self.check()
-            if not self.keyboard.typeChar(digit, self.hwnd):
-                raise Uncertain("坐标输入失败")
+            try:
+                win32api.PostMessage(self.hwnd, win32con.WM_CHAR, ord(digit), 0)
+            except win32api.error as exc:
+                raise Uncertain("坐标输入失败") from exc
+            self.wait(0.065)
 
     def close(self):
         self.camera.close()

@@ -18,6 +18,18 @@ kDialog = (0.24, 0.20, 0.76, 0.80)
 kWideDialog = (0.15, 0.1, 0.85, 0.9)
 kWorld = (0.04, 0.04, 0.96, 0.97)
 
+# 状态栏图标去边后分成 4×4 格，每格只记录平均 RGB 的高四位。
+# 顺序为黑马、鹿、仙鹤。仅作正向证据，未收录的坐骑不能据此判为步行。
+kMountColors = np.array([
+    [0x145, 0x257, 0x233, 0x234, 0x269, 0x556, 0x323, 0x212,
+     0x568, 0x545, 0x423, 0x323, 0x223, 0x368, 0x38b, 0x234],
+    [0x100, 0x643, 0x643, 0x432, 0x000, 0x974, 0x642, 0x742,
+     0x432, 0xb85, 0x864, 0x332, 0x643, 0x752, 0x962, 0xb83],
+    [0x000, 0x000, 0x222, 0xeee, 0x000, 0x521, 0x333, 0x232,
+     0x000, 0x421, 0x000, 0x000, 0x542, 0x000, 0x000, 0x000],
+])
+kMountBgr = (((kMountColors[:, :, None] >> [0, 4, 8]) & 15) * 16 + 8).astype(np.float32)
+
 
 @dataclass(frozen=True)
 class Box:
@@ -92,6 +104,7 @@ class ReturnVision:
         self.hits = {}
         self.focus = None
         self.mapName = None
+        self.mountReason = ""
         self.expanded = set()
 
     def clip(self, box):
@@ -176,10 +189,19 @@ class ReturnVision:
                 if (-2 <= gap <= 3*left.h and right.x > left.x and
                         abs(left.point()[1]-right.point()[1]) < left.h*0.45):
                     pairs.append(((x, y), Box(left.x, left.y, right.x+right.w-left.x, left.h)))
+        def alignedWith(title, digits):
+            if title == digits:
+                return True
+            if (0 < digits.y-title.y < 3.2*title.h and
+                    abs(digits.point()[0]-title.point()[0]) <= 2*title.h):
+                return True
+            # 横排小地图将坐标放在地图名右侧，要求两者在同一行。
+            gap = digits.x - title.x - title.w
+            return (0 <= gap <= 3*title.h and
+                    abs(digits.point()[1]-title.point()[1]) < 0.45*title.h)
+
         aligned = [(name, title, xy, digits) for name, title in names for xy, digits in pairs
-                   if title == digits or (
-                       0 < digits.y-title.y < 3.2*title.h and
-                       abs(digits.point()[0]-title.point()[0]) <= 2*title.h)]
+                   if alignedWith(title, digits)]
         if len(aligned) == 1:
             return aligned[0]
         if len(names) == 1 and not pairs:
@@ -223,48 +245,129 @@ class ReturnVision:
             self.cache["mount"] = self.detectMount()
         return self.cache["mount"]
 
+    def mountScale(self):
+        """按同起点的红蓝条区分两种头像布局。缺少蓝条时保留原有红条判断。"""
+        corner = self.image[:120, :500]
+
+        def bars(low, high):
+            mask = cv2.inRange(corner, low, high)
+            contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+            return [(x, y, w, h) for x, y, w, h in map(cv2.boundingRect, contours)
+                    if w > 6*h and w >= 24]
+
+        blue = bars((140, 0, 0), (255, 155, 125))
+        for x, y, w, h in sorted(bars((0, 0, 142), (125, 120, 255)), key=lambda b: -b[3]):
+            if not (36 <= x <= 205 and 1.8*y <= x <= 2.7*y):
+                continue
+            for bx, by, bw, _ in blue:
+                if abs(x-bx) > x/30 or not 0.05*x <= by-y <= 0.2*x:
+                    continue
+                # 旧布局的状态条更靠左；满条与起点比例可排除窄头像布局。
+                classic = x < 2.25*y or max(w, bw) > 1.85*x
+                unit = x / (66 if classic else 82)
+                if max(w, bw) <= 160*unit:
+                    # 头像边缘可能有几像素裁剪，优先采用邻近的常用缩放。
+                    standard = min((0.8, 1, 1.25, 1.5, 1.75, 2), key=lambda s: abs(unit-s))
+                    return (standard if abs(unit-standard) <= 0.06*unit else unit), True
+        return self.healthScale(), False
+
+    def mountIcon(self, scale):
+        """只搜索小地图左侧的状态栏，要求边框和内部颜色分布同时匹配。"""
+        area = self.clip(Box(self.w-round(525*scale), round(48*scale),
+                             round(365*scale), round(60*scale)))
+        if area.w < 28*scale or area.h < 28*scale:
+            return None
+        strip = cv2.resize(self.crop(area), None, fx=1/scale, fy=1/scale)
+        # 归一化后图标为 28×28。每格 6×6，跳过边缘两像素，压缩后金边可能断开。
+        grid = cv2.blur(strip, (6, 6), anchor=(0, 0)).astype(np.float32)
+        height, width = strip.shape[0]-27, strip.shape[1]-27
+
+        def hasBorder(side):
+            b, g, r = cv2.split(side.astype(np.int16))
+            return np.mean((g-b > 6) & (r >= g-8) & (r > 85) & (b > 25)) >= 0.2
+
+        for reference in kMountBgr:
+            error = np.zeros((height, width), np.float32)
+            for i, color in enumerate(reference):
+                y, x = 2+6*(i//4), 2+6*(i%4)
+                diff = grid[y:y+height, x:x+width] - color
+                error += np.einsum("ijk,ijk->ij", diff, diff)
+            score, _, (x, y), _ = cv2.minMaxLoc(error)
+            if score > reference.size * 16**2:
+                continue
+            tile = strip[y:y+28, x:x+28]
+            sides = (tile[:2], tile[-2:], tile[:, :2], tile[:, -2:])
+            if sum(map(hasBorder, sides)) >= 3:
+                return Box(area.x+round(x*scale), area.y+round(y*scale), round(28*scale), round(28*scale))
+        return None
+
     def detectMount(self):
-        scale = self.healthScale()
+        scale, paired = self.mountScale()
         if not scale:
+            self.mountReason = "无法定位头像状态条"
             return None
         left, top, right, bottom = (round(n*scale) for n in (90, 12, 203, 31))
         name = self.single(Box(left, top, right-left, bottom-top))
-        if not name:
+        if len(name) < 2:
+            self.mountReason = "头像名称不清晰"
             return None
         cx, cy = self.w//2, self.h//2
         half = round(150*scale)
-        area = self.clip(Box(cx-half, cy-half, 2*half, half))
+        # 近景下头顶名字可能高出数百像素。先核实本人，再判断状态图标和高度。
+        top = max(0, cy-round(390*scale))
+        area = self.clip(Box(cx-half, top, 2*half, cy-top))
         hsv = cv2.cvtColor(self.crop(area), cv2.COLOR_BGR2HSV)
         purple = cv2.inRange(hsv, (105, 95, 155), (150, 255, 255))
         # 连接同一行的蓝紫色文字，要求与头像名称一致，避免把邻近玩家当作自己。
-        mask = cv2.dilate(purple, np.ones((3, 9), np.uint8))
+        mask = cv2.dilate(purple, np.ones((2*round(scale)+1, 2*round(4*scale)+1), np.uint8))
         found = []
         for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
             x, y, w, h = cv2.boundingRect(c)
             box = Box(x+area.x, y+area.y, w, h)
-            if not (8*scale <= h <= 21*scale and w > h and
+            if not (8*scale <= h <= 21*scale and h < w <= 215*scale and
                     abs(box.point()[0]-cx) <= 18*scale):
                 continue
-            if self.single(Box(box.x-1, box.y-1, w+2, h+2)) == name:
-                found.append(box)
+            # 不同描边需要不同留白。仍要求完整名称一致，不能用近似字替代。
+            for pad in (1, 0, max(2, round(3*scale)), max(3, round(4*scale))):
+                text = self.single(Box(box.x-pad, box.y-pad, w+2*pad, h+2*pad))
+                if text.replace('”', '"') == name.replace('”', '"'):
+                    found.append(box)
+                    break
         if len(found) != 1:
+            self.mountReason = "未匹配到本人头顶名称" if not found else "出现多个同名目标"
             return None
         box = found[0]
         self.hits["人物名"] = box
-        # 用两张已标注实图的高度区间保守判断。字高和 UI 比例应同时吻合。
         lift = cy-box.y-box.h/2
-        if 32 <= lift/scale <= 56 and 2.4 <= lift/box.h <= 4.2:
+        icon = self.mountIcon(scale)
+        if icon:
+            self.hits["坐骑状态"] = icon
+            if lift/scale >= 75 and lift/box.h >= 5.4:
+                self.mountReason = "状态图标与本人名称高度一致"
+                return True
+            self.mountReason = "状态图标与人物高度不一致"
+            return None
+        # 较高的步行名字只在红蓝条相互印证、名字紧靠中轴且字高吻合时接受。
+        centered = paired and abs(box.point()[0]-cx) <= 6*scale
+        maxLift, maxRatio = (70, 4.6) if centered else (56, 4.2)
+        if 32 <= lift/scale <= maxLift and 2.4 <= lift/box.h <= maxRatio:
+            self.mountReason = "本人名称处于步行高度"
             return False
         if 75 <= lift/scale <= 118 and 5.4 <= lift/box.h <= 8.8:
+            self.mountReason = "本人名称处于骑乘高度"
             return True
+        self.mountReason = "人物高度不在可靠范围内"
         return None
 
     def travelBlocked(self):
         """在切换骑乘、恢复寻路前检查过场、战斗控制和遮挡操作的弹窗。"""
         hints = ("正在传送", "切换场景", "加载中", "眩晕", "定身", "封穴", "麻痹",
                  "僵直", "恐惧", "昏睡", "不能移动", "无法移动", "战斗中", "无法骑乘")
-        return any(any(hint in text for hint in hints) or text in ("确定", "确认", "取消")
-                   for text, _ in self.words(kDialog))
+        for raw, _ in self.words(kDialog):
+            text = normalize(raw)
+            if any(hint in text for hint in hints) or text in ("确定", "确认", "取消"):
+                return True
+        return False
 
     def entry(self):
         # 弧形入口从右向左排字。先用地图名到右边缘的距离估算 UI 缩放。
@@ -281,6 +384,19 @@ class ReturnVision:
         titleArea = self.search("面板标题", Box(self.w-round(176*scale), round(246*scale),
                                              round(176*scale), round(60*scale)))
         if any("自动寻路" in normalize(t) for t, _ in self.words(titleArea, 3)):
+            return None
+        digits = self.hits.get("坐标")
+        if digits and digits.x >= title.x + title.w and abs(digits.point()[1]-title.point()[1]) < title.h/2:
+            # 横排地图下方是整行按钮，按标题字高缩放，并复核按钮内的金色文字。
+            unit = title.h / 15
+            area = self.search("寻路入口", Box(self.w-round(165*unit), title.y+round(135*unit),
+                                               round(165*unit), round(90*unit)))
+            button = unique([b for t, b in self.words(area, 4) if normalize(t) == "自动寻路"], "自动寻路")
+            if button and 2 < button.w/button.h < 5:
+                gold = cv2.inRange(self.crop(button), (0, 85, 145), (145, 255, 255))
+                if gold.mean() > 6:
+                    self.hits["寻路入口"] = button
+                    return button
             return None
         # 按弧线上的字序逐字读，避免整行 OCR 混入下方的水平面板标题。
         # 只接受至少三个字及颜色同时吻合的同一组，搜索扩大时微调 UI 比例。
@@ -338,22 +454,25 @@ class ReturnVision:
                             1.08*left.w <= move.w <= 1.65*left.w and
                             abs(move.point()[1]-left.point()[1]) <= left.h*0.25 and
                             self.single(move) == "移动"):
-                        if not any(abs(p.xField.x-left.x) < left.w/3 and
-                                   abs(p.xField.y-left.y) < left.h/2 for p in panels):
-                            panels.append(Panel(left, right, move))
+                        panels.append(Panel(left, right, move))
         return panels
 
     def panel(self):
         if "panel" not in self.cache:
+            candidates = []
             for wide, width in enumerate((230, 460)):
-                area = self.search("坐标栏", Box(self.w-width, self.h//5, width, self.h), bool(wide))
-                panels = self.findPanels(area)
-                if not panels:
-                    panels = self.findPanels(area, 40)
-                panel = unique(panels, "坐标栏")
-                if panel:
-                    self.hits.update(X=panel.xField, Y=panel.yField, 移动=panel.move)
-                    break
+                region = Box(self.w-width, self.h//5, width, self.h)
+                area = self.search("坐标栏", region, bool(wide))
+                # 即使窄区域已有命中，也检查外侧和另一亮度阈值，排除第二组控件。
+                for threshold in (60, 40):
+                    for panel in self.findPanels(area, threshold):
+                        left = panel.xField
+                        if not any(abs(p.xField.x-left.x) < left.w/3 and
+                                   abs(p.xField.y-left.y) < left.h/2 for p in candidates):
+                            candidates.append(panel)
+            panel = unique(candidates, "坐标栏")
+            if panel:
+                self.hits.update(X=panel.xField, Y=panel.yField, 移动=panel.move)
             self.cache["panel"] = panel
         return self.cache["panel"]
 
@@ -417,7 +536,7 @@ class ReturnVision:
             if button:
                 x, y = button.point()
                 hints = ("死亡", "重伤", "复活", "倒计时", "虚弱", "救援", "倒地")
-                if any(any(t in word for t in hints) and abs(b.point()[0]-x) < self.w*0.25
+                if any(any(t in normalize(word) for t in hints) and abs(b.point()[0]-x) < self.w*0.25
                        and abs(b.point()[1]-y) < self.h*0.25 for word, b in self.words(region)):
                     return button
                 # 有些版本只显示按钮，必须能在字外找到完整按钮边框。
@@ -434,22 +553,27 @@ class ReturnVision:
         return None
 
     def confirm(self, scene):
+        self.hits.pop("确定", None)
         for region in (kDialog, kWideDialog):
             area = self.search("切图弹窗", region, region == kWideDialog)
-            words = self.words(area)
-            hints = [b for t, b in words if any(label in normalize(t) for label in kLabels[scene])]
+            words = [(normalize(t), b) for t, b in self.words(area)]
+            # 地图上的地名可能与其他弹窗重叠。要求文字表明前往目标，而非离开目标。
+            hints = [b for t, b in words if any(
+                re.search(r"(?:前往|传送至|传送到|进入|去往|移动到|到达|前去)[：:【「“(\[]*" + label, t)
+                for label in kLabels[scene])]
             if not hints:
                 continue
-            button = self.locate("确定", region, wide=region == kWideDialog)
+            button = unique([b for t, b in words if t in kLabels["确定"]], "确定")
             if button:
                 x, y = button.point()
                 def nearby(b):
                     return abs(x-b.point()[0]) < 0.2*self.w and 0 < y-b.point()[1] < 0.26*self.h
 
                 other = "苗人洞" if scene == "雪原" else "雪原"
-                if any(nearby(b) and other in normalize(t) for t, b in words):
+                if any(nearby(b) and other in t for t, b in words):
                     return None
                 if any(nearby(b) for b in hints):
+                    self.hits["确定"] = button
                     return button
         return None
 

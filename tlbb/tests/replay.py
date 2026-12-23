@@ -12,14 +12,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from return_vision import ReturnVision, Uncertain
 
 
-def recognize(path):
+def recognize(path, mountOnly=False):
     image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError("无法解码图片")
     view = ReturnVision(image)
-    _, pos = view.position()
     mount = {True: "骑乘", False: "步行", None: "未确认"}[view.mountState()]
-    result = dict(地图=view.mapName, 坐标=pos, 坐骑=mount, 尺寸=list(image.shape[1::-1]))
+    result = dict(坐骑=mount, 坐骑依据=view.mountReason, 尺寸=list(image.shape[1::-1]))
+    if mountOnly:
+        return result
+    _, pos = view.position()
+    result.update(地图=view.mapName, 坐标=pos)
     panel = view.panel()
     if panel:
         result["坐标栏"] = {k: vars(v) for k, v in vars(panel).items()}
@@ -41,15 +44,20 @@ def recognize(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("images", nargs="+", type=Path, help="完整游戏客户区截图或者截图目录")
+    parser.add_argument("--mount-only", action="store_true", help="只检查骑乘状态和判断依据")
+    args = parser.parse_args()
     failed = False
-    for item in parser.parse_args().images:
-        paths = sorted(item.glob("*.png")) if item.is_dir() else [item]
+    for item in args.images:
+        paths = [item]
+        if item.is_dir():
+            paths = sorted(p for p in item.iterdir() if p.is_file() and p.suffix.lower() in
+                           (".png", ".jpg", ".jpeg", ".webp"))
         if not paths:
-            parser.error("截图目录中没有 PNG 图片")
+            parser.error("截图目录中没有 PNG、JPEG 或 WebP 图片")
         for path in paths:
             start = time.monotonic()
             try:
-                result = recognize(path)
+                result = recognize(path, args.mount_only)
             except (OSError, ValueError, Uncertain, cv2.error) as exc:
                 result = {"错误": str(exc)}
                 failed = True

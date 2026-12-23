@@ -26,13 +26,13 @@ class ReturnTask:
         self.nextDeathCheck = 0
         self.travelDeadline = None
 
-    def see(self, front=False):
+    def see(self, front=False, beforeInput=False):
         view = self.io.see(front=front)
         if self.travelDeadline is not None and time.monotonic() >= self.travelDeadline:
             raise Uncertain("恢复寻路时已超过行程时限，取消本次操作")
         if self.inTrip:
-            # 没有可辨认的红条立即检查。红条正常时也定期复核，避免每帧大区域 OCR。
-            if not view.healthScale() or time.monotonic() >= self.nextDeathCheck:
+            # 监测时按红条与间隔复核，实际操作前不能沿用上次的存活判断。
+            if beforeInput or not view.healthScale() or time.monotonic() >= self.nextDeathCheck:
                 if view.revive():
                     if not self.role["revive"]:
                         raise Uncertain("途中死亡，未开启死亡后立即起身，请手动处理")
@@ -60,7 +60,7 @@ class ReturnTask:
         missed = False
         while True:
             with io.exclusive():
-                view = self.see(front=io.foreground or sent)
+                view = self.see(front=io.foreground or sent, beforeInput=True)
                 if done(view):
                     return
                 target = locate(view)
@@ -126,7 +126,7 @@ class ReturnTask:
                         lambda v: v.confirm(scene) or v.position()[0] == scene)
         io.report("确认前往" + scene)
         with io.exclusive():
-            view = self.see(front=io.foreground)
+            view = self.see(front=io.foreground, beforeInput=True)
             if view.position()[0] == scene:
                 return
             confirm = view.confirm(scene)
@@ -138,13 +138,13 @@ class ReturnTask:
             view = self.see()
             if view.confirm(scene):
                 # 后台点击没有关闭弹窗。只有在前台再次验证弹窗后才能点击。
-                view = self.see(front=True)
+                view = self.see(front=True, beforeInput=True)
                 button = view.confirm(scene)
                 if button and view.position()[0] != scene:
                     io.click(button.point())
         io.wait(1)
         with io.exclusive():
-            view = self.see(front=io.foreground)
+            view = self.see(front=io.foreground, beforeInput=True)
             if view.confirm(scene):
                 raise Uncertain("切图弹窗仍未关闭")
             if view.position()[0] != scene and view.worldTarget(scene):
@@ -161,7 +161,7 @@ class ReturnTask:
         io.report(f"输入目标坐标 {self.target}")
         with io.exclusive():
             for attempt in range(2):
-                view = self.see(front=io.foreground or bool(attempt))
+                view = self.see(front=io.foreground or bool(attempt), beforeInput=True)
                 scene, xy = view.position()
                 if scene != self.scene:
                     raise Uncertain("输入坐标前无法确认地图")
@@ -175,7 +175,7 @@ class ReturnTask:
                 for field, number in zip((panel.xField, panel.yField), self.target):
                     io.number(field.point(), number)
                 io.wait(0.25)
-                view = self.see()
+                view = self.see(beforeInput=True)
                 panel = view.panel()
                 if (panel and view.position()[0] == self.scene and
                         view.verifyFields(panel, self.target)):
@@ -193,18 +193,35 @@ class ReturnTask:
         action = "上马" if wanted else "下马"
         key = self.role["actions"]["dismount"]["key"]
         for attempt in range(2):
-            before = self.see()
-            state = before.mountState()
+            # 首帧可能被特效遮住。只补采一次，后面仍需连续两帧明确一致。
+            for sample in range(2):
+                if sample:
+                    io.wait(0.4)
+                before = self.see()
+                here, pos = before.position()
+                if here != scene or (xy is not None and pos != xy):
+                    io.report(f"位置变化，取消{action}")
+                    return False
+                state = before.mountState()
+                if state is not None:
+                    break
+            else:
+                reason = getattr(before, "mountReason", "") or "坐骑状态未确认"
+                io.report(f"{reason}，跳过{action}键")
+                self.riding = None
+                return False
             io.wait(0.4)
             with io.exclusive():
-                view = self.see(front=io.foreground or bool(attempt))
+                view = self.see(front=io.foreground or bool(attempt), beforeInput=True)
                 here, pos = view.position()
                 if here != scene or (xy is not None and pos != xy):
                     io.report(f"位置变化，取消{action}")
                     return False
-                if state is None or view.mountState() != state:
+                current = view.mountState()
+                if current != state:
                     self.riding = None
-                    io.report(f"坐骑状态未确认，跳过{action}键")
+                    reason = getattr(view, "mountReason", "") if current is None else "两帧坐骑状态不一致"
+                    io.report(f"{reason or '坐骑状态未确认'}，跳过{action}键")
                     return False
                 self.riding = state
                 if state == wanted:
@@ -326,7 +343,7 @@ class ReturnTask:
                     raise Uncertain("无法确认到点下马，已暂停剩余动作")
                 continue
             with io.exclusive():
-                if self.see(front=io.foreground).position() != (self.scene, self.target):
+                if self.see(front=io.foreground, beforeInput=True).position() != (self.scene, self.target):
                     raise Uncertain("角色位置有变化，已取消剩余动作")
                 io.report(kNames[name] + " · " + action["key"])
                 io.key(action["key"])

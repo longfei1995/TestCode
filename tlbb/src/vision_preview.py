@@ -15,7 +15,7 @@ def render(view, failure=False):
         cv2.rectangle(image, box.point(0, 0), box.point(1, 1), color, 1)
     for name, box in view.hits.items():
         cv2.rectangle(image, box.point(0, 0), box.point(1, 1), (98, 244, 92), 2)
-        if name not in ("地图", "坐标", "对话标题", "人物名"):
+        if name not in ("地图", "坐标", "对话标题", "人物名", "坐骑状态"):
             cv2.circle(image, box.point(), 3, red, -1)
     if failure and view.focus:
         box = view.focus
@@ -55,7 +55,7 @@ def previewShot(shot):
             info = "寻路入口与坐标栏未确认"
     except Uncertain as exc:
         info = str(exc)
-    detail = f"{shot.source} · {view.w}×{view.h} · {info}"
+    detail = f"{shot.source} · {view.w}×{view.h} · {view.mountReason} · {info}"
     return encodePreview(render(view), text, detail)
 
 

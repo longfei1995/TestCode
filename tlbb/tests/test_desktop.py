@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -18,7 +19,45 @@ from return_vision import Box, ReturnVision, Uncertain, kDialog, Panel, parseCoo
 from role_config import RoleStore, newRole, validateRole
 from task_manager import TaskManager
 from vision_preview import previewShot
-from window_capture import Geometry, Shot, WindowChanged
+from window_capture import Geometry, Shot, WindowCapture, WindowChanged, listWindows
+
+
+class WindowTest(unittest.TestCase):
+    def testOnlyUsableWindowsAreListed(self):
+        with patch("window_capture.win32gui") as gui, patch("window_capture.win32process") as process, \
+                patch("window_capture.os.getpid", return_value=7):
+            gui.EnumWindows.side_effect = lambda visit, arg: [visit(i, arg) for i in range(1, 7)]
+            gui.IsWindowVisible.side_effect = lambda hwnd: hwnd != 1
+            process.GetWindowThreadProcessId.side_effect = lambda hwnd: (0, 7 if hwnd == 2 else 8)
+            gui.GetClientRect.side_effect = lambda hwnd: (0, 0, 100 if hwnd == 3 else 800, 600)
+            gui.GetWindowText.side_effect = lambda hwnd: {3: "小窗口", 4: "", 5: "普通窗口", 6: "天龙八部"}[hwnd]
+            self.assertEqual([item["hwnd"] for item in listWindows()], [6, 5])
+
+    def testLateFrameCannotSatisfyNextRequest(self):
+        camera = WindowCapture(7, 9)
+        camera.bounds = Mock(return_value=Geometry(0, 0, 1280, 720, 96))
+        callbacks = {}
+        with patch("windows_capture.WindowsCapture") as capture, patch("window_capture.win32gui") as gui:
+            capture.return_value.event.side_effect = lambda fn: callbacks.update({fn.__name__: fn})
+            gui.GetForegroundWindow.return_value = 0
+            # 模拟第一次复制画面尚未结束，第二次申请已到达。
+            camera._start()
+            first, second = Future(), Future()
+            camera.request = first
+            frame = Mock(timespan=1)
+            pixels = np.zeros((720, 1280, 3), np.uint8)
+            def copyPixels():
+                camera.request = second
+                return pixels
+            frame.frame_buffer = Mock()
+            frame.frame_buffer.__getitem__ = Mock(return_value=Mock(copy=copyPixels))
+            callbacks["on_frame_arrived"](frame, None)
+            self.assertIs(first.result(timeout=1), pixels)
+            self.assertFalse(second.done())
+            callbacks["on_closed"]()
+            self.assertIsNone(second.result(timeout=1))
+            self.assertIsNone(camera.take())
+            camera.close()
 
 
 class VisionTest(unittest.TestCase):
@@ -50,6 +89,32 @@ class VisionTest(unittest.TestCase):
             self.assertEqual(ReturnVision(self.image, lambda _: items).position(), ("大理", None))
         items = [item("大理寺", 360, 40), item("9 81", 365, 90)]
         self.assertEqual(ReturnVision(self.image, lambda _: items).position(), ("大理寺", (9, 81)))
+
+    def testHorizontalHeaderAndEntry(self):
+        view = ReturnVision(self.image)
+        label = Box(1142, 5, 39, 15)
+        items = [("苏州", label), ("240", Box(1213, 6, 21, 12)), ("259", Box(1243, 7, 21, 11))]
+        button = Box(1157, 173, 60, 20)
+        view.words = lambda box, zoom=None: items if box.y == 0 else (
+            [("自动寻路", button)] if box.y < 160 else [])
+        self.assertEqual(view.position(), ("苏州", (240, 259)))
+        self.assertIsNone(view.entry())
+        self.image[174:182, 1158:1200] = (60, 180, 230)
+        self.assertEqual(view.entry(), button)
+
+    def testOverlayAfterCursorMoveBlocksClick(self):
+        io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
+        io.foreground = True
+        bounds = Geometry(0, 0, 1280, 720, 96)
+        io.shot = Shot(self.image, bounds, "模拟", time.monotonic())
+        io.camera.bounds = Mock(return_value=bounds)
+        with patch("game_io.win32gui") as gui, patch("game_io.win32api") as api:
+            gui.GetForegroundWindow.return_value = 5
+            gui.GetAncestor.side_effect = [5, 6]
+            api.GetCursorPos.return_value = (42, 53)
+            with self.assertRaisesRegex(Uncertain, "遮挡"):
+                io.click((42, 53))
+            api.mouse_event.assert_not_called()
 
     def testNpcListAndDialog(self):
         view = ReturnVision(self.image)
@@ -103,6 +168,21 @@ class VisionTest(unittest.TestCase):
                                         ("确定", Box(610, 360, 40, 20))])
         self.assertIsNone(view.confirm("雪原"))
         self.assertIsNotNone(view.confirm("苗人洞"))
+        view.words.return_value[0] = ("是否离开雪原？", Box(600, 300, 110, 25))
+        self.assertIsNone(view.confirm("雪原"))
+        self.assertNotIn("确定", view.hits)
+
+    def testMapLabelIsNotADestinationPrompt(self):
+        view = ReturnVision(self.image)
+        view.words = Mock(return_value=[("雪原", Box(600, 300, 50, 25)),
+                                        ("确认删除角色", Box(580, 330, 130, 20)),
+                                        ("确定", Box(610, 360, 40, 20))])
+        self.assertIsNone(view.confirm("雪原"))
+
+    def testSpacedTravelWarning(self):
+        view = ReturnVision(self.image)
+        view.words = Mock(return_value=[("正 在 传 送", Box(600, 300, 110, 25))])
+        self.assertTrue(view.travelBlocked())
 
     def testOcrPosition(self):
         for title in ("银皑雪原", "苗人洞"):
@@ -130,6 +210,23 @@ class VisionTest(unittest.TestCase):
 
 
 class RoleTest(unittest.TestCase):
+    def testInvalidRoleStructure(self):
+        role = newRole()
+        for invalid in (dict(id=None), dict(id=12), dict(actions=None), dict(actions={}),
+                        dict(actions=dict(role["actions"], summon=None))):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validateRole({**role, **invalid})
+
+    def testDefaultAndSavedKeys(self):
+        role = newRole()
+        self.assertEqual([role["actions"][key]["key"] for key in ("dismount", "summon")], ["F10", "F5"])
+        self.assertFalse(any(item["enabled"] for item in role["actions"].values()))
+        with tempfile.TemporaryDirectory() as folder:
+            store = RoleStore(folder)
+            role["actions"]["dismount"]["key"] = "F8"
+            store.save(role)
+            self.assertEqual(RoleStore(folder).roles[role["id"]]["actions"]["dismount"]["key"], "F8")
+
     def testStoreAndIsolation(self):
         with tempfile.TemporaryDirectory() as folder:
             store = RoleStore(folder)

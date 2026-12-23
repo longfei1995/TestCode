@@ -5,18 +5,12 @@ from keyboard_simulator import KeyboardSimulator, repeatInput, validateInterval
 from window_capture import geometry
 
 
-kSequenceKeys = set(KeyboardSimulator.kVirtualKeyCode) - {
-    "SHIFT", "CTRL", "ALT", "WIN", "LSHIFT", "RSHIFT", "LCTRL", "RCTRL",
-    "LALT", "RALT", "CAPSLOCK", "NUMLOCK", "SCROLLLOCK", "PAUSE", "PRINTSCREEN", "~",
-}
-
-
 def parseSequence(text):
     if not isinstance(text, str):
         raise ValueError("按键序列必须是文本")
     keys = [key for key in re.split(r"[\s,，]+", text.strip().upper()) if key]
     for i, key in enumerate(keys, 1):
-        if key not in kSequenceKeys:
+        if key not in KeyboardSimulator.kVirtualKeyCode:
             raise ValueError(f"第 {i} 个按键「{key}」无效，请用空格分隔单键")
     return keys
 

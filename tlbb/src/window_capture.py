@@ -3,6 +3,7 @@ import ctypes
 import os
 import threading
 import time
+from concurrent.futures import Future
 from ctypes import wintypes
 from dataclasses import dataclass
 
@@ -13,7 +14,6 @@ import win32process
 from PIL import ImageGrab
 
 from return_vision import Uncertain
-from window_manager import WindowManager
 
 
 def enableDpi():
@@ -22,17 +22,23 @@ def enableDpi():
 
 def listWindows():
     items = []
-    for hwnd, title in WindowManager().getAllWindows():
+
+    def collect(hwnd, _):
         try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
             if pid == os.getpid():
-                continue
+                return True
             _, _, width, height = win32gui.GetClientRect(hwnd)
-            if width < 480 or height < 320:
-                continue
-            items.append(dict(hwnd=hwnd, pid=pid, title=title[:100], width=width, height=height))
+            title = win32gui.GetWindowText(hwnd)
+            if title and width >= 480 and height >= 320:
+                items.append(dict(hwnd=hwnd, pid=pid, title=title[:100], width=width, height=height))
         except win32gui.error:
-            continue
+            pass  # 枚举过程中窗口可能被关闭。
+        return True
+
+    win32gui.EnumWindows(collect, None)
     return sorted(items, key=lambda w: "天龙" not in w["title"])
 
 
@@ -93,9 +99,9 @@ class WindowCapture:
         self.hwnd = hwnd
         self.pid = pid
         self.control = None
-        self.fresh = threading.Event()
-        self.request = threading.Event()
-        self.frame = None
+        self.frameLock = threading.Lock()
+        self.request = None
+        self.closed = False
         self.started = False
         self.lastTime = None
         self.reason = ""
@@ -110,16 +116,22 @@ class WindowCapture:
 
         @capture.event
         def on_frame_arrived(frame, capture_control):
-            if self.request.is_set() and frame.timespan != self.lastTime:
-                self.request.clear()
+            with self.frameLock:
+                request = self.request
+                if request is None or frame.timespan == self.lastTime:
+                    return
+                self.request = None
                 self.lastTime = frame.timespan
-                self.frame = frame.frame_buffer[:, :, :3].copy()
-                self.fresh.set()
+            # 复制耗时可能超过本次超时。结果只能送回原请求，不能覆盖下一帧。
+            request.set_result(frame.frame_buffer[:, :, :3].copy())
 
         @capture.event
         def on_closed():
-            self.frame = None
-            self.fresh.set()
+            with self.frameLock:
+                self.closed = True
+                if self.request is not None:
+                    self.request.set_result(None)
+                    self.request = None
 
         self.control = capture.start_free_threaded()
 
@@ -135,18 +147,29 @@ class WindowCapture:
             # 新建或缩放窗口时首帧可能只有标题栏，短暂等待下一帧。
             deadline = time.monotonic() + 1.2
             while time.monotonic() < deadline:
-                self.fresh.clear()
-                self.request.set()
-                if not self.fresh.wait(max(0, deadline - time.monotonic())) or self.frame is None:
+                with self.frameLock:
+                    if self.closed:
+                        self.reason = "窗口捕获已关闭"
+                        break
+                    self.request = request = Future()
+                try:
+                    frame = request.result(timeout=max(0, deadline - time.monotonic()))
+                except TimeoutError:
+                    with self.frameLock:
+                        if self.request is request:
+                            self.request = None
                     self.reason = "等待新画面超时"
                     break
-                crop = clientCrop(self.hwnd, bounds, self.frame)
+                if frame is None:
+                    self.reason = "窗口捕获已关闭"
+                    break
+                crop = clientCrop(self.hwnd, bounds, frame)
                 if bounds != self.bounds():
                     raise WindowChanged("捕获期间窗口尺寸或位置变化，请重新定位")
                 if crop is not None and crop[4:-4:4, 4:-4:4].std() > 2:
                     self.reason = ""
                     return Shot(crop, bounds, "窗口捕获", time.monotonic())
-                self.reason = f"画面尺寸或内容无效：{self.frame.shape[:2]} / {bounds.width}×{bounds.height}"
+                self.reason = f"画面尺寸或内容无效：{frame.shape[:2]} / {bounds.width}×{bounds.height}"
         # 桌面截图仅限已在前台的完整可见客户区。
         if win32gui.GetForegroundWindow() != self.hwnd:
             return None

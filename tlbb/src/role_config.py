@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 
 from auto_key import validateAutoKey
-from game_param import getWebConfigDir, kDefaultKey
+from game_param import getWebConfigDir
 
 kActions = ("dismount", "summon", "battle")
 kKeys = [f"F{i}" for i in range(1, 13)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
@@ -15,16 +15,13 @@ kDefaultAutoKey = dict(sequence="", intervalMs=300)
 
 
 def newRole(name="角色 1"):
-    # 旧版 F7 的含义不唯一，不能默认开启召宠或开战。
-    horse = kDefaultKey.horse.upper()
-    summon = kDefaultKey.pet_attack.upper()
     return {
         "id": uuid.uuid4().hex, "name": name, "scene": "雪原",
         "x": 107, "y": 109, "interval": 20, "revive": False,
         "autoKey": kDefaultAutoKey.copy(),
         "actions": {
-            "dismount": {"enabled": False, "key": horse if horse in kKeys else "F10"},
-            "summon": {"enabled": False, "key": summon if summon in kKeys else "F5"},
+            "dismount": {"enabled": False, "key": "F10"},
+            "summon": {"enabled": False, "key": "F5"},
             "battle": {"enabled": False, "key": "L"},
         },
     }
@@ -36,7 +33,11 @@ def validateRole(data):
     name = data.get("name")
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 24:
         raise ValueError("请输入 1 至 24 个字符的角色名")
-    role = {"name": name.strip(), "id": uuid.UUID(hex=data["id"]).hex}
+    try:
+        roleId = uuid.UUID(hex=data.get("id")).hex
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("角色编号无效") from exc
+    role = {"name": name.strip(), "id": roleId}
     if data.get("scene") not in kMaps or type(data.get("revive")) is not bool:
         raise ValueError("场景或起身选项无效")
     role.update(scene=data["scene"], revive=data["revive"])
@@ -47,9 +48,13 @@ def validateRole(data):
         role[key] = value
     role["autoKey"] = validateAutoKey(data.get("autoKey", kDefaultAutoKey))
     role["actions"] = {}
+    actions = data.get("actions")
+    if not isinstance(actions, dict):
+        raise ValueError("到点动作配置无效")
     for action in kActions:
-        item = data["actions"][action]
-        if item["key"] not in kKeys or type(item["enabled"]) is not bool:
+        item = actions.get(action)
+        if (not isinstance(item, dict) or item.get("key") not in kKeys
+                or type(item.get("enabled")) is not bool):
             raise ValueError("请检查到点按键，仅支持 F1–F12、字母或数字")
         role["actions"][action] = dict(key=item["key"], enabled=item["enabled"])
     return role

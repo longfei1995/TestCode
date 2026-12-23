@@ -4,7 +4,6 @@ import os
 import threading
 from concurrent.futures import Future
 from pathlib import Path
-from queue import SimpleQueue
 
 import win32api
 import win32con
@@ -26,7 +25,7 @@ def parseHotkey(text):
         raise ValueError("请输入快捷键")
     *mods, key = [part.strip().upper() for part in text.split("+")]
     names = [name for name in kModifiers if name.upper() in mods]
-    if len(names) != len(mods) or key not in kHotkeyKeys or (not names and not key.startswith("F")):
+    if len(names) != len(mods) or key not in kHotkeyKeys or (not names and len(key) == 1):
         raise ValueError("快捷键支持 F1–F12，或 Ctrl、Alt、Shift 与字母、数字、功能键的组合")
     return "+".join([*names, key]), sum(kModifiers[n] for n in names), KeyboardSimulator.kVirtualKeyCode[key]
 
@@ -66,7 +65,9 @@ class ClickHotkeys:
         self.path = Path(folder or getWebConfigDir()) / "mouse_click.yaml"
         self.config = kDefaultClick.copy()
         self.registered = {}
-        self.commands = SimpleQueue()
+        self.pending = {}
+        self.commandLock = threading.Lock()
+        self.closed = False
         self.thread = None
         self.ready = threading.Event()
         self.error = ""
@@ -79,11 +80,17 @@ class ClickHotkeys:
 
     def save(self, data):
         config = validateClick(data)
-        if not self.thread or not self.thread.is_alive():
-            raise ValueError("快捷键服务未启动")
         result = Future()
-        self.commands.put((config, result))
-        win32api.PostThreadMessage(self.thread.native_id, kApplyMessage, 0, 0)
+        with self.commandLock:
+            if self.closed or not self.thread or not self.thread.is_alive():
+                raise ValueError("快捷键服务未启动")
+            token = id(result)
+            self.pending[token] = (config, result)
+            try:
+                win32api.PostThreadMessage(self.thread.native_id, kApplyMessage, token, 0)
+            except Exception:
+                self.pending.pop(token)
+                raise
         return result.result()
 
     def close(self):
@@ -136,7 +143,11 @@ class ClickHotkeys:
                 if not ok:
                     break
                 if msg[1] == kApplyMessage:
-                    config, result = self.commands.get()
+                    with self.commandLock:
+                        command = self.pending.pop(msg[2], None)
+                    if not command:
+                        continue
+                    config, result = command
                     try:
                         with self.tasks.lock:
                             if "click" in self.tasks.workers:
@@ -150,7 +161,14 @@ class ClickHotkeys:
                         self.tasks.stop("click")
                     elif msg[2] == self.registered.get(self.config["start"]):
                         self.tasks.startClick(self.config)
+        except Exception as exc:
+            self.error = f"连点热键服务已停止：{exc}"
         finally:
+            with self.commandLock:
+                self.closed = True
+                for _, result in self.pending.values():
+                    result.set_exception(ValueError("连点热键服务已停止"))
+                self.pending.clear()
             self.ready.set()
             self.tasks.stop("click")
             for code in self.registered.values():

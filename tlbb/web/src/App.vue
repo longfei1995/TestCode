@@ -24,7 +24,7 @@ const clickWarning = computed(()=>hotkeyError.value || (status('click')==='pause
 const locked = computed(()=>active(selected.value))
 const target = computed(()=>windows.value.find(w=>binding(w)===bindings.value[selected.value]))
 const binding = (w:GameWindow) => w.pid + '/' + w.hwnd
-let api:Bridge, timer:number, loading=false, revision=0
+let api:Bridge, timer:number, loading=false, revision=0, previewRevision=0
 function notify(text:string, bad=false){message.value=text;error.value=bad}
 function fail(e:unknown){notify(e instanceof Error ? e.message : String(e),true)}
 async function run(work:()=>Promise<void>){
@@ -34,6 +34,7 @@ async function run(work:()=>Promise<void>){
   try{await work()}catch(e){fail(e)}finally{busy.value=false}
 }
 function choose(id:string){
+  previewRevision++
   selected.value=id
   preview.value=undefined
   deleting.value=false
@@ -100,15 +101,19 @@ async function saveClick(){
 async function start(){
   const w=target.value
   if(!w) return notify('请先选择游戏窗口',true)
+  const seq=++revision
   const data=tab.value==='keys' ? await api.startAutoKey(role.value!,w.hwnd,w.pid)
                                : await api.start(role.value!,w.hwnd,w.pid)
+  if(seq!==revision) return
   revision++
   states.value=data
   notify('配置已保存，任务已启动')
 }
 async function stop(id:string|null){
+  const seq=++revision
   try{
     const data=id==='click' ? await api.stopClick() : await api.stop(id)
+    if(seq!==revision) return
     revision++
     states.value=data
     notify('已请求停止')
@@ -118,19 +123,22 @@ const failedPreview = ref(false)
 async function inspect(failure=false){
   const id=selected.value, w=target.value
   if(!failure && !w) return notify('请先选择游戏窗口',true)
+  const seq=++previewRevision
+  const current=()=>seq===previewRevision && !deleting.value &&
+    (failure ? state.value?.hasFailure : target.value===w)
   previewing.value=true
   try{
     const data=failure ? await api.failure(id) : await api.preview(w!.hwnd,w!.pid)
-    if(tab.value==='return' && selected.value===id && (failure ? state.value?.hasFailure : target.value===w)){
+    if(current()){
       failedPreview.value=failure
       preview.value=data
     }
-  }catch(e){fail(e)}finally{previewing.value=false}
+  }catch(e){if(current()) fail(e)}finally{previewing.value=false}
 }
 onMounted(()=>{
   window.addEventListener('pywebviewready',load)
   load()
-  window.setTimeout(()=>{if(!api) notify('尚未连接桌面服务，请通过新版 EXE 或 start_web.py 打开。',true)},3500)
+  window.setTimeout(()=>{if(!api) notify('尚未连接桌面服务，请通过 EXE 或 start_web.py 打开。',true)},3500)
 })
 onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebviewready',load)})
 </script>

@@ -72,6 +72,12 @@ class RecognitionTest(unittest.TestCase):
         self.assertTrue(view.verifyFields(panel, (107, 109)))
         self.assertFalse(view.verifyFields(panel, (109, 107)))
 
+    def testDuplicateAcrossSearchRegions(self):
+        image = np.zeros((720, 1280, 3), np.uint8)
+        image[300:336, -160:] = image[450:486, 910:1070] = form()
+        with self.assertRaises(Uncertain):
+            ReturnVision(image).panel()
+
 
 if __name__ == "__main__":
     unittest.main()

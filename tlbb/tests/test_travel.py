@@ -5,12 +5,13 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from return_task import RestartRoute, ReturnTask
-from return_vision import Box, ReturnVision, Uncertain
+from return_vision import Box, ReturnVision, Uncertain, kMountBgr
 from role_config import newRole
 
 
@@ -32,6 +33,64 @@ class MountVisionTest(unittest.TestCase):
         self.assertIsNone(self.sample(90, name="路人").mountState())
         self.assertIsNone(self.sample(42, extra=True).mountState())
         self.assertIsNone(ReturnVision(np.zeros((420, 600, 3), np.uint8)).mountState())
+
+    def addIcon(self, view, index=0, x=855, border=True):
+        # 使用分块色值构造测试图标，不依赖或保存用户截图。
+        icon = view.image[63:91, x:x+28]
+        if border:
+            icon[:] = (85, 125, 150)
+        blocks = kMountBgr[index].reshape(4, 4, 3)
+        icon[2:-2, 2:-2] = blocks.repeat(6, axis=0).repeat(6, axis=1)
+
+    def testCloseCameraNeedsBothIconAndName(self):
+        for i in range(len(kMountBgr)):
+            view = self.sample(225)
+            self.addIcon(view, i, x=850+31*i)
+            self.assertIs(view.mountState(), True)
+            self.assertIn("坐骑状态", view.hits)
+        for view in (self.sample(225, name="路人"), self.sample(225, extra=True), self.sample(42)):
+            self.addIcon(view)
+            self.assertIsNone(view.mountState())
+        self.assertIsNone(self.sample(225).mountState())
+
+    def testIgnoreWrongRegionAndUnframedIcons(self):
+        view = self.sample(200)
+        self.addIcon(view, border=False)
+        self.addIcon(view, x=100)
+        self.assertIsNone(view.mountState())
+        view = self.sample(200)
+        self.addIcon(view)
+        view.image[65:89, 857:881] = (20, 110, 185)
+        self.assertIsNone(view.mountState())
+
+    def testScaledAndCompressedIcon(self):
+        view = self.sample(180)
+        self.addIcon(view)
+        for scale in (0.8, 1.25, 1.5, 2):
+            image = cv2.resize(view.image, None, fx=scale, fy=scale)
+            image = cv2.imdecode(cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 90])[1], 1)
+            with self.subTest(scale=scale):
+                self.assertIsNotNone(ReturnVision(image).mountIcon(scale))
+
+    def testClassicBarsAndCenteredName(self):
+        view = self.sample(64)
+        view.image[33:37] = 0
+        view.image[32:38, 67:207] = (0, 0, 240)
+        view.image[41:45, 67:170] = (235, 40, 15)
+        view.image[289:303, 615:665] = (240, 55, 120)
+        self.assertEqual(view.mountScale(), (1, True))
+        self.assertIs(view.mountState(), False)
+        shifted = ReturnVision(np.roll(view.image, 11, axis=1), view.ocr)
+        shifted.image[:110] = view.image[:110]
+        self.assertIsNone(shifted.mountState())
+
+    def testNamePaddingRetryAndCache(self):
+        view = self.sample(44)
+        view.ocr = Mock(side_effect=[[("小明", 0.99)], [("小明", 0.5)], [("小明", 0.95)]])
+        self.assertIs(view.mountState(), False)
+        self.assertIs(view.mountState(), False)
+        self.assertEqual(view.ocr.call_count, 3)
+        self.assertIn("步行", view.mountReason)
 
     def testStatusMessages(self):
         view = self.sample(42)
@@ -187,6 +246,16 @@ class TravelTest(unittest.TestCase):
             self.task.finish()
         self.assertEqual(self.io.keys, [])
 
+    def testObscuredFirstFrameNeedsTwoClearFrames(self):
+        self.io.mountState = Mock(side_effect=[None, False, False, True, True])
+        self.assertTrue(self.task.changeMount(True, "雪原"))
+        self.assertEqual(self.io.keys, [self.key])
+
+    def testObscuredThenConflictingNeverToggles(self):
+        self.io.mountState = Mock(side_effect=[None, False, True])
+        self.assertFalse(self.task.changeMount(True, "雪原"))
+        self.assertEqual(self.io.keys, [])
+
     def testUnclearMountNeverToggles(self):
         self.io.mounted = None
         self.io.here = self.end
@@ -238,4 +307,22 @@ class TravelTest(unittest.TestCase):
         with self.assertRaisesRegex(Uncertain, "未开启"):
             self.task.finish()
         self.assertTrue(self.io.dead)
+        self.assertEqual(self.io.keys, [])
+
+    def testDeathJustBeforeArrivalKey(self):
+        self.task.inTrip = True
+        self.task.nextDeathCheck = self.io.now + 5
+        self.io.here = self.end
+        self.io.dead = True
+        self.io.healthScale = lambda: 1
+        self.role["actions"]["dismount"]["enabled"] = False
+        self.role["actions"]["battle"]["enabled"] = True
+        with self.assertRaisesRegex(Uncertain, "途中死亡"):
+            self.task.finish()
+        self.assertEqual(self.io.keys, [])
+
+    def testNoMountToggleAfterChangingMap(self):
+        self.io.mounted = False
+        self.io.position = Mock(side_effect=[self.io.here, ("苏州", (15, 20))])
+        self.assertFalse(self.task.changeMount(True, "雪原"))
         self.assertEqual(self.io.keys, [])

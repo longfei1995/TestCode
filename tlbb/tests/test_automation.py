@@ -44,7 +44,7 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validateAutoKey(dict(sequence="F1", intervalMs=n))
         for invalid in (dict(start="Ctrl+F12"), dict(button="middle"), dict(start="Ctrl+Ctrl+K"),
-                        dict(start="A"), dict(stop="CTRL+Z", start="ctrl + z")):
+                        dict(start="A"), dict(start="F"), dict(stop="CTRL+Z", start="ctrl + z")):
             with self.assertRaises(ValueError):
                 validateClick({**kDefaultClick, **invalid})
 
@@ -136,6 +136,22 @@ class InputTest(unittest.TestCase):
 
 
 class HotkeyTest(unittest.TestCase):
+    def testFailedMessageDoesNotApplyOnNextSave(self):
+        with tempfile.TemporaryDirectory() as folder, patch("mouse_clicker.ctypes"):
+            keys = ClickHotkeys(TaskManager(), folder)
+            keys.start()
+            try:
+                with patch("mouse_clicker.win32api.PostThreadMessage", side_effect=OSError("发送失败")):
+                    with self.assertRaises(OSError):
+                        keys.save(dict(kDefaultClick, start="F8"))
+                pending = threading.Thread(target=keys.save, args=(dict(kDefaultClick, start="F9"),), daemon=True)
+                pending.start()
+                pending.join(2)
+                self.assertFalse(pending.is_alive())
+                self.assertEqual(keys.config["start"], "F9")
+            finally:
+                keys.close()
+
     def testRegistrationRollbackChangeAndReload(self):
         with tempfile.TemporaryDirectory() as folder, patch("mouse_clicker.ctypes") as native:
             api = native.windll.user32
@@ -200,6 +216,21 @@ class HotkeyTest(unittest.TestCase):
 
 
 class TaskTest(unittest.TestCase):
+    def testRejectedStartDoesNotOverwriteRole(self):
+        with tempfile.TemporaryDirectory() as folder, patch("desktop_api.RoleStore", return_value=RoleStore(folder)), \
+                patch("desktop_api.listWindows", return_value=[dict(hwnd=1, pid=2)]), \
+                patch("task_manager.runAutoKey", side_effect=lambda c, h, p, s, cb: s.wait(5)):
+            api = DesktopApi(enableHotkeys=False)
+            try:
+                first = api.load()["roles"][0]
+                second = api.create()
+                api.startAutoKey(dict(first, autoKey=dict(sequence="Q", intervalMs=100)), 1, 2)
+                with self.assertRaisesRegex(ValueError, "窗口"):
+                    api.start(dict(second, name="不应保存"), 1, 2)
+                self.assertEqual(RoleStore(folder).roles[second["id"]]["name"], second["name"])
+            finally:
+                api._close()
+
     def testConflictsAndDifferentWindows(self):
         role, other = newRole(), newRole()
         for item in (role, other):

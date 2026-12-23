@@ -42,7 +42,7 @@ class TaskManager:
                 self.states["click"] = dict(kind="click", status="paused", step=str(exc),
                                             count=0, logs=[log], hasFailure=False)
 
-    def _start(self, kind, roleId, data, hwnd, pid, description):
+    def checkStart(self, kind, roleId, hwnd):
         with self.lock:
             if self.closing:
                 raise ValueError("助手正在关闭")
@@ -52,6 +52,10 @@ class TaskManager:
                 raise ValueError("请先停止所有回点任务，再启动连点")
             if roleId in self.workers or any(w[0] == hwnd for w in self.workers.values()):
                 raise ValueError("该角色或窗口已有运行中的任务")
+
+    def _start(self, kind, roleId, data, hwnd, pid, description):
+        with self.lock:
+            self.checkStart(kind, roleId, hwnd)
             config = deepcopy(data)
             stop = threading.Event()
             delay = min(len(self.workers)*0.15, 1.5)
