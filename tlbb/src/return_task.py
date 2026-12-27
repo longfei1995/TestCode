@@ -1,5 +1,6 @@
 """各地图共用回点步骤。任务只使用本角色的配置和绑定窗口。"""
 import time
+from contextlib import nullcontext
 from datetime import datetime
 
 from game_io import FrameExpired
@@ -39,11 +40,15 @@ class ReturnTask:
         self.nextDeathCheck = 0
         self.travelDeadline = None
         self.restoringBattle = False
+        self.lastMonitor = None
+        self.checkBattleClose = False
 
-    def setPhase(self, phase, battleState=None):
+    def setPhase(self, phase, battleState=None, step=None):
         progress = getattr(self.io, "progress", None)
         if progress is not None:
             values = dict(phase=phase, battleState=battleState)
+            if step is not None:
+                values["step"] = step
             if battleState is not None:
                 values["lastCheck"] = datetime.now().strftime("%H:%M:%S")
             progress(**values)
@@ -668,6 +673,17 @@ class ReturnTask:
             raise Uncertain("无法复核自动战斗设置和开关按钮，已暂停")
         raise Uncertain("未确认技能面板的“战斗”选项卡，已暂停")
 
+    def closeBattlePanel(self, view):
+        """仅在开战复核的最后一帧、持有输入锁时收起设置。下次巡检只检查，不补发。"""
+        io = self.io
+        if (view.systemOptions() or view.panel() or view.travelBlocked()
+                or not io.unchanged(view.battleButton)):
+            io.report("设置面板变化或有其他遮挡，跳过 ESC，继续监测")
+            return
+        io.key("ESC")
+        self.checkBattleClose = True
+        io.report("已发送 ESC 收起自动战斗设置")
+
     def verifyBattle(self, clicked):
         """同图追怪允许移动。只用设置面板的按钮确认结果，避免把短暂提示当作开关。"""
         io = self.io
@@ -678,22 +694,27 @@ class ReturnTask:
             if index >= 3 and time.monotonic()-start >= 6:
                 break
             io.wait(0.3)
-            view = self.see(beforeInput=True)
-            elapsed = time.monotonic()-start
-            scene, _ = view.position()
-            if scene and scene != self.scene:
-                raise Uncertain("确认自动战斗时地图发生变化")
-            state = self.battleStatus(view)
-            if scene != self.scene:
-                state = "未确认"
-            if state == "已开启":
-                if view.mountState() is True:
-                    raise Uncertain("自动战斗与骑乘状态冲突，请检查")
-                if previous == state:
-                    io.wait()
-                    io.report("已连续确认自动战斗开启 · " + view.battleReason)
-                    return True
-                seenOn = True
+            # 第二帧可能发送 ESC，先获取输入锁再取帧。直接采集，避免误关玩家打开的系统菜单。
+            confirming = previous == "已开启"
+            with io.exclusive() if confirming else nullcontext():
+                view = io.see(front=confirming and io.foreground)
+                self.checkTrip(view, beforeInput=True)
+                elapsed = time.monotonic()-start
+                scene, _ = view.position()
+                if scene and scene != self.scene:
+                    raise Uncertain("确认自动战斗时地图发生变化")
+                state = self.battleStatus(view)
+                if scene != self.scene:
+                    state = "未确认"
+                if state == "已开启":
+                    if view.mountState() is True:
+                        raise Uncertain("自动战斗与骑乘状态冲突，请检查")
+                    if confirming:
+                        io.wait()
+                        io.report("已连续确认自动战斗开启 · " + view.battleReason)
+                        self.closeBattlePanel(view)
+                        return True
+                    seenOn = True
             # 点击后给游戏留出响应时间。出现过“关闭自动战斗”后绝不补点。
             if state == previous == "已关闭" and not seenOn and elapsed >= 1.5:
                 return False
@@ -750,17 +771,35 @@ class ReturnTask:
                 io.report("召唤宠物 · " + summon["key"])
                 io.key(summon["key"])
             io.wait(0.8)
+        self.checkBattleClose = False
         self.startBattle()
-        self.setPhase("monitoring", "已开启")
         io.report("已到达目标，回点完成，继续监测")
+        self.lastMonitor = None
+        self.updateMonitor(self.scene, "已开启")
+
+    def updateMonitor(self, scene, state, hidden=False):
+        """每次巡检都更新时间，日志仅记录本轮首次结果及状态变化。"""
+        # 面板隐藏时只展示上次的确认结果，不把它当作新证据或重新打开面板。
+        if hidden and state == "未确认" and self.lastMonitor == (scene, "已开启"):
+            self.setPhase("monitoring", "已开启（上次确认）", f"监测中 · {scene} · 上次确认自动战斗已开启")
+            return
+        step = f"监测中 · {scene} · 自动战斗{state}"
+        self.setPhase("monitoring", state, step)
+        if self.lastMonitor != (scene, state):
+            self.io.report(step)
+            self.lastMonitor = (scene, state)
 
     def monitorBattle(self, view, xy):
         """战斗中允许追怪。未看到设置面板按钮时不触发回点。"""
         io = self.io
         state = self.battleStatus(view)
-        self.setPhase("monitoring", state)
+        scene = view.mapName or self.scene
+        if self.checkBattleClose:
+            self.checkBattleClose = False
+            if view.battleVisible:
+                io.report("仍可见自动战斗设置，不重复发送 ESC")
+        self.updateMonitor(scene, state, hidden=not view.battleVisible)
         if state != "已关闭" or xy is None:
-            io.report(f"监测中 · {view.mapName or self.scene} · 自动战斗{state}")
             return
         io.wait(0.55)
         check = self.see()

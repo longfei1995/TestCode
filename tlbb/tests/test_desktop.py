@@ -730,7 +730,10 @@ class Replay:
         return self.mounted
 
     def battleState(self):
-        self.battleButton = self.box
+        self.battleVisible = self.actions[-1:] != ["ESC"]
+        self.battleButton = self.box if self.battleVisible else None
+        if not self.battleVisible:
+            return "未确认"
         return "已开启" if self.actions and self.actions[-1] == "点击开启" else "已关闭"
 
     def unchanged(self, box):
@@ -844,7 +847,7 @@ class MengpoTest(unittest.TestCase):
         self.assertEqual((self.io.npcClicks, self.io.panelClicks), (2, 2))
         self.assertGreaterEqual(self.io.now, 12)
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.actions, ["F10", "M", "F10", "点击开启"])
+        self.assertEqual(self.io.actions, ["F10", "M", "F10", "点击开启", "ESC"])
 
     def testReplanAfterLocalRetries(self):
         self.io.misses = 3
@@ -911,7 +914,7 @@ class FlowTest(unittest.TestCase):
         task = ReturnTask(newRole(), io)
         task.routeOnce(recovering=True)
         self.assertTrue(task.completed)
-        self.assertEqual(io.actions, ["点击开启"])
+        self.assertEqual(io.actions, ["点击开启", "ESC"])
 
     def testExpiredMapFrameIsRecheckedBeforeSending(self):
         for opened, expired, count in ((False, False, 1), (True, False, 0), (False, True, 0)):
@@ -967,7 +970,7 @@ class FlowTest(unittest.TestCase):
                 io = Replay("雪原", origin)
                 io.index = 3
                 ReturnTask(role, io).cycle()
-                self.assertEqual(io.actions, ["F10", "M", "F10", "点击开启"])
+                self.assertEqual(io.actions, ["F10", "M", "F10", "点击开启", "ESC"])
                 self.assertEqual(io.coords, [107, 109])
                 self.assertEqual(io.index, 8)
 
@@ -979,15 +982,15 @@ class FlowTest(unittest.TestCase):
         task = ReturnTask(role, io)
         task.cycle()
         self.assertEqual(io.coords, [107, 109])
-        self.assertEqual(io.actions, ["点击开启"])
+        self.assertEqual(io.actions, ["点击开启", "ESC"])
         io.index = 6  # 到点后在本图走动，不重复寻路
         task.cycle()
         self.assertEqual(io.index, 6)
-        self.assertEqual(io.actions, ["点击开启"])
+        self.assertEqual(io.actions, ["点击开启", "ESC"])
         io.index = 3  # 离开目标地图，重新回点
         io.coords.clear()
         task.cycle()
-        self.assertEqual(io.actions, ["点击开启", "F10", "M", "F10", "点击开启"])
+        self.assertEqual(io.actions, ["点击开启", "ESC", "F10", "M", "F10", "点击开启", "ESC"])
         self.assertEqual(io.index, 8)
 
     def testStartAtDestination(self):
@@ -999,7 +1002,7 @@ class FlowTest(unittest.TestCase):
         task.cycle()
         task.cycle()
         self.assertEqual(io.coords, [])
-        self.assertEqual(io.actions, ["点击开启"])
+        self.assertEqual(io.actions, ["点击开启", "ESC"])
 
     def testSingleMisreadAfterArrival(self):
         io = Replay("雪原")
@@ -1009,7 +1012,7 @@ class FlowTest(unittest.TestCase):
         io.position = Mock(side_effect=[("苏州", (10, 20)), ("雪原", (15, 28))])
         task.cycle()
         self.assertTrue(task.completed)
-        self.assertEqual(io.actions, ["点击开启"])
+        self.assertEqual(io.actions, ["点击开启", "ESC"])
 
     def testUnknownOriginBlocksInput(self):
         io = Replay("雪原")
@@ -1052,7 +1055,7 @@ class FlowTest(unittest.TestCase):
             task.cycle()
             task.cycle()
             self.assertEqual(io.coords, [107, 109])
-            self.assertEqual(io.actions, ["F10", "M", "F10", "点击开启"])
+            self.assertEqual(io.actions, ["F10", "M", "F10", "点击开启", "ESC"])
             self.assertTrue(task.completed)
 
     def testMissingEvidence(self):

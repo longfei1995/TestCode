@@ -314,7 +314,15 @@ class TravelIO:
         if key == "ESC" and self.menuOpen:
             self.menuOpen = False
         elif key == "ESC" and self.escapeClosesPanel:
-            self.panelOpen = False
+            if self.battleButton:
+                self.skillVisible = self.battleVisible = False
+                self.battleButton = None
+            else:
+                self.panelOpen = False
+
+    def showBattlePanel(self):
+        self.skillVisible = self.battleVisible = True
+        self.battleButton = Box(50, 50, 20, 20)
 
     def revive(self):
         return Box(0, 0, 10, 10) if self.dead else None
@@ -327,9 +335,8 @@ class TravelIO:
                 self.battleTab = Box(30, 30, 20, 20)
             elif point == (40, 40) and self.battleTab:
                 self.clicks.append("战斗")
-                self.battleVisible = True
                 self.battleTab = None
-                self.battleButton = Box(50, 50, 20, 20)
+                self.showBattlePanel()
             elif point == (60, 60) and self.battleButton:
                 self.clicks.append("开启")
                 self.fighting = True
@@ -498,7 +505,62 @@ class BattleTest(unittest.TestCase):
         self.task.cycle()
         self.io.progress.assert_called_once()
         self.assertEqual(self.io.progress.call_args.kwargs["phase"], "monitoring")
+        self.assertEqual(self.io.progress.call_args.kwargs["battleState"], "已开启（上次确认）")
+        self.assertIn("上次确认", self.io.progress.call_args.kwargs["step"])
         self.assertTrue(self.task.completed)
+
+    def testBattlePanelClosesOnceWithoutStoppingBattle(self):
+        self.io.progress = Mock()
+        self.task.cycle()
+        self.assertFalse(self.io.battleVisible)
+        self.assertTrue(self.io.fighting)
+        self.io.progress.reset_mock()
+        for _ in range(200):
+            self.task.cycle()
+        self.assertEqual(self.io.progress.call_count, 200)
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
+        self.assertEqual(self.io.clicks, ["技能", "战斗", "开启"])
+        self.assertEqual(self.io.logs.count("监测中 · 雪原 · 自动战斗已开启"), 1)
+
+    def testEscapeIgnoredDoesNotRepeatOrFloodLog(self):
+        self.io.escapeClosesPanel = False
+        self.task.cycle()
+        for _ in range(20):
+            self.task.cycle()
+        self.assertTrue(self.io.battleVisible)
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
+        self.assertEqual(self.io.logs.count("监测中 · 雪原 · 自动战斗已开启"), 1)
+        self.assertEqual(sum("不重复发送 ESC" in line for line in self.io.logs), 1)
+
+    def testMonitoringReportsChangesAndNewArrival(self):
+        self.task.cycle()
+        self.task.cycle()
+        self.io.showBattlePanel()
+        self.io.battleButton = None  # 面板被局部遮挡
+        self.task.cycle()
+        self.task.cycle()
+        self.io.showBattlePanel()
+        self.task.cycle()
+        self.task.cycle()
+        self.io.fighting = False
+        self.task.cycle()
+        self.task.cycle()
+        self.assertEqual([line.split("自动战斗")[-1] for line in self.io.logs if line.startswith("监测中")],
+                         ["已开启", "未确认", "已开启", "已关闭", "已开启"])
+        self.assertEqual(self.io.keys, ["F10", "ESC", "ESC"])
+
+    def testBattleCloseSkipsChangedButtonOrMenu(self):
+        self.io.mounted = False
+        self.io.fighting = True
+        self.io.showBattlePanel()
+        self.io.unchanged = Mock(return_value=False)
+        self.assertTrue(self.task.verifyBattle(clicked=False))
+        self.io.unchanged.assert_called_once()
+        self.io.unchanged.return_value = True
+        self.io.menuOpen = True
+        self.assertTrue(self.task.verifyBattle(clicked=False))
+        self.assertTrue(self.io.menuOpen)
+        self.assertEqual(self.io.keys, [])
 
     def assertPaused(self, keys):
         with self.assertRaises(Uncertain):
@@ -512,18 +574,18 @@ class BattleTest(unittest.TestCase):
         self.task.cycle()
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "F5"])
+        self.assertEqual(self.io.keys, ["F10", "F5", "ESC"])
         self.assertEqual(self.io.clicks, ["技能", "战斗", "开启"])
 
     def testSystemOptionsBeforeMountAndPathPanel(self):
         self.io.menuOpen = self.io.panelOpen = True
         self.task.cycle()
-        self.assertEqual(self.io.keys, ["ESC", "F10", "ESC"])
+        self.assertEqual(self.io.keys, ["ESC", "F10", "ESC", "ESC"])
         self.assertTrue(any("连续确认系统选项菜单关闭" in log for log in self.io.logs))
         self.io.menuOpen = True
         self.task.cycle()
         self.assertTrue(self.io.menuOpen)
-        self.assertEqual(self.io.keys.count("ESC"), 2)
+        self.assertEqual(self.io.keys.count("ESC"), 3)
 
     def testOptionsDisappearedBeforeKey(self):
         self.io.systemOptions = Mock(side_effect=[True, False, False])
@@ -548,7 +610,7 @@ class BattleTest(unittest.TestCase):
         self.role["actions"]["summon"]["enabled"] = True
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "ESC", "F5"])
+        self.assertEqual(self.io.keys, ["F10", "ESC", "F5", "ESC"])
         self.assertFalse(self.io.panelOpen)
 
     def testArrivalPanelThatStaysOpenPreventsBattle(self):
@@ -576,11 +638,12 @@ class BattleTest(unittest.TestCase):
     def testMonitorRestartsBattleWithoutSummoningAgain(self):
         self.role["actions"]["summon"]["enabled"] = True
         self.task.cycle()
+        self.io.showBattlePanel()
         self.io.fighting = False
         self.task.cycle()
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "F5"])
+        self.assertEqual(self.io.keys, ["F10", "F5", "ESC", "ESC"])
         self.assertEqual(self.io.clicks, ["技能", "战斗", "开启", "开启"])
 
     def testMonitorOnlyReturnsAfterConfirmedOff(self):
@@ -590,33 +653,36 @@ class BattleTest(unittest.TestCase):
         self.task.sendDestination = Mock(side_effect=lambda: setattr(self.io, "here", target))
         self.task.cycle()
         self.task.sendDestination.assert_not_called()
+        self.io.showBattlePanel()
         self.io.fighting = False
         self.task.cycle()
         self.task.sendDestination.assert_called_once()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10"])
+        self.assertEqual(self.io.keys, ["F10", "ESC", "ESC"])
 
     def testMonitorIgnoresUnknownOrSingleOff(self):
         self.task.cycle()
+        self.io.showBattlePanel()
         self.io.battleState = Mock(side_effect=["未确认", "已关闭", "已开启"])
         self.task.cycle()
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10"])
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
 
     def testMonitorCannotToggleIfEvidenceDisappears(self):
         self.task.cycle()
+        self.io.showBattlePanel()
         self.io.battleState = Mock(side_effect=["已关闭", "已关闭"] + ["未确认"]*8)
         with self.assertRaisesRegex(Uncertain, "无法复核"):
             self.task.cycle()
         self.assertFalse(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10"])
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
 
     def testObscuredMountRecoversBeforeBattle(self):
         self.io.mountState = lambda: None if self.io.now < 3 else False
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, [])
+        self.assertEqual(self.io.keys, ["ESC"])
 
     def testUnknownOrFailedMountBlocksBattle(self):
         self.io.mounted = None
@@ -635,14 +701,14 @@ class BattleTest(unittest.TestCase):
         self.io.mountState = lambda: None if "F5" in self.io.keys else self.io.mounted
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "F5"])
+        self.assertEqual(self.io.keys, ["F10", "F5", "ESC"])
 
     def testAlreadyOnDoesNotToggle(self):
         self.io.mounted = False
         self.io.fighting = True
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, [])
+        self.assertEqual(self.io.keys, ["ESC"])
         self.assertEqual(self.io.clicks, ["技能", "战斗"])
 
     def testExistingSkillPanelSkipsIcon(self):
@@ -734,7 +800,7 @@ class BattleTest(unittest.TestCase):
         self.io.mountState = lambda: self.io.fighting and not self.io.keys
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10"])
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
         self.assertEqual(self.io.clicks, ["技能", "战斗", "开启", "开启"])
 
     def testTwoFailedAttemptsPause(self):
@@ -785,7 +851,7 @@ class RecoveryTest(unittest.TestCase):
         self.task.goToMap.assert_called_once_with("大理")
         self.task.navigate.assert_called_once()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10"])
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
 
     def testArrivalDuringCooldownSkipsRoute(self):
         def arrive():
@@ -803,7 +869,7 @@ class RecoveryTest(unittest.TestCase):
         self.task.cycle()
         self.task.navigate.assert_called_once()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10"])
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
 
     def testDisabledRevivePausesWithoutRetry(self):
         def die():
@@ -828,7 +894,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(sum("7 秒后重新定位" in line for line in self.io.logs), 25)
         self.assertFalse(self.task.inTrip)
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10"])
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
 
     def testSingleIntervalForRecoveryAndMonitoring(self):
         self.role["interval"] = 13
@@ -878,7 +944,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.task.goToMap.call_count, 9)
         self.assertEqual(sum("7 秒后" in line for line in self.io.logs), 8)
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10"])
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
 
     def testUnsafeInputCannotBeRetried(self):
         self.task.navigate = Mock(side_effect=Uncertain("窗口位置变化"))
@@ -905,7 +971,7 @@ class TravelTest(unittest.TestCase):
         self.io.position = lambda: ("雪原", (int(self.io.now), 17)) if self.io.now < 20 else self.end
         self.task.verifyArrival()
         self.task.finish()
-        self.assertEqual(self.io.keys, [])
+        self.assertEqual(self.io.keys, ["ESC"])
         self.assertTrue(any("落马" in line for line in self.io.logs))
         self.assertTrue(any("位置有变化" in line for line in self.io.logs))
         self.assertTrue(any("连续两帧确认到达" in line for line in self.io.logs))
@@ -922,7 +988,7 @@ class TravelTest(unittest.TestCase):
         self.assertEqual(self.io.keys, [self.key])
         self.assertTrue(self.io.mounted)
         self.task.finish()
-        self.assertEqual(self.io.keys, [self.key, self.key])
+        self.assertEqual(self.io.keys, [self.key, self.key, "ESC"])
         self.assertFalse(self.io.mounted)
 
     def testWorldRecovery(self):
@@ -1035,7 +1101,7 @@ class TravelTest(unittest.TestCase):
         self.task.navigate = Mock(side_effect=navigate)
         self.task.cycle()
         self.assertEqual(self.task.goToMap.call_count, 2)
-        self.assertEqual(self.io.keys, [self.key])
+        self.assertEqual(self.io.keys, [self.key, "ESC"])
 
     def testWaitForManualReviveBeforeStarting(self):
         self.io.progress = Mock()
