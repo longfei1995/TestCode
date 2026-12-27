@@ -64,7 +64,6 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(role["autoKey"], dict(sequence="", intervalMs=300))
             self.assertEqual(role["actions"], {
                 "dismount": {"key": "F8"}, "summon": {"key": "F4", "enabled": True},
-                "battle": {"key": "K"},
             })
             self.assertEqual(yaml.safe_load(path.read_text(encoding="utf-8")), [old])
             role["autoKey"] = dict(sequence="q, q 2", intervalMs=135)

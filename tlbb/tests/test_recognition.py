@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from return_vision import ReturnVision, Uncertain
+from return_vision import Box, ReturnVision, Uncertain, kSkillLuma
 
 
 def form(scale=1, filled=False, label="移动", coords=(107, 109)):
@@ -57,6 +57,46 @@ class RecognitionTest(unittest.TestCase):
         self.assertEqual(view.battleState(), "冲突")
         view = self.battleScreen([(275, 280, "自动战斗已开启"), (512, 630, "自动战斗已开启")])
         self.assertEqual(view.battleState(), "未确认")
+
+    def testSkillIconRequiresUniqueGoldMatchAtBottom(self):
+        for size in (32, 48, 64):
+            gray = cv2.resize(kSkillLuma, (size, size)).astype(np.int16)
+            icon = np.clip(gray[:, :, None]+[-35, 0, 28], 0, 255).astype(np.uint8)
+            image = np.zeros((360, 500, 3), np.uint8)
+            image[:size, :size] = icon
+            image[-size:, 120:120+size] = gray[:, :, None]
+            self.assertIsNone(ReturnVision(image).skillIcon())
+            image[-size:, 120:120+size] = icon
+            self.assertEqual(ReturnVision(image).skillIcon().point(), (120+size//2, 360-size//2))
+            image[-size:, 300:300+size] = icon
+            with self.assertRaisesRegex(Uncertain, "多个技能图标"):
+                ReturnVision(image).skillIcon()
+
+    def testSkillTabNeedsTitleAndNeighbor(self):
+        title = ("普通技能", Box(290, 40, 156, 28))
+        tab = ("战斗", Box(408, 686, 57, 31))
+        life = ("生活", Box(320, 685, 56, 33))
+        for words in ([title, tab, life], [tab, life], [tab, title], [tab]):
+            view = ReturnVision(np.zeros((740, 620, 3), np.uint8))
+            view.words = lambda _: words
+            self.assertEqual(view.battleState(), "未确认")
+            self.assertEqual(view.battleTab, tab[1] if len(words) == 3 else None)
+            self.assertEqual(view.battleState(), "未确认")
+
+    def testBattleButtonOffsetAndConflict(self):
+        title = ("自动战斗设置", Box(352, 42, 231, 27))
+        start = ("开启自动战斗", Box(490, 914, 155, 31))
+        stop = ("关闭自动战斗", start[1])
+        for words, state in (([title, start], "已关闭"), ([title, stop], "已开启"),
+                             ([title, start, stop], "冲突"), ([title, title, stop], "冲突"),
+                             ([title, start, ("自动战斗已开启", Box(340, 222, 130, 28))], "冲突"),
+                             ([start], "未确认"), ([title], "未确认")):
+            view = ReturnVision(np.zeros((1047, 805, 3), np.uint8))
+            view.words = lambda _: words
+            self.assertEqual(view.battleState(), state)
+            self.assertEqual(view.hits.get("开启自动战斗"), start[1] if state == "已关闭" else None)
+            if state in ("未确认", "冲突"):
+                self.assertIsNone(view.battleButton)
 
     def testSyntheticScreens(self):
         for w, h, scale in ((1024, 768, 1), (1280, 720, 1.25), (1920, 1080, 1.5)):

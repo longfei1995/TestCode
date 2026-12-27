@@ -15,7 +15,7 @@ def render(view, failure=False):
         cv2.rectangle(image, box.point(0, 0), box.point(1, 1), color, 1)
     for name, box in view.hits.items():
         cv2.rectangle(image, box.point(0, 0), box.point(1, 1), (98, 244, 92), 2)
-        if name not in ("地图", "坐标", "对话标题", "人物名", "坐骑状态", "战斗设置", "战斗提示"):
+        if name not in ("地图", "坐标", "对话标题", "人物名", "坐骑状态", "技能标题", "战斗提示", "系统选项"):
             cv2.circle(image, box.point(), 3, red, -1)
     if failure and view.focus:
         box = view.focus
@@ -42,9 +42,15 @@ def previewShot(shot):
     view = ReturnVision(shot.image)
     scene, pos = view.position()
     mount = {True: "骑乘", False: "步行", None: "坐骑未确认"}[view.mountState()]
+    if bar := view.statusBar():
+        mount += f" · {len(bar.tiles)} 个状态图标"
     battle = view.battleState()
     text = f"{view.mapName or '地图未确认'} · {pos or '坐标未确认'} · {mount} · 自动战斗{battle}"
     try:
+        if not view.skillVisible and battle not in ("受限", "冲突"):
+            text += " · " + ("找到技能图标" if view.skillIcon() else "技能图标未确认")
+        if view.systemOptions():
+            text += " · 系统选项已打开"
         panel = view.panel()
         if panel:
             info = "寻路已展开 · X、Y 输入框与移动按钮已确认"

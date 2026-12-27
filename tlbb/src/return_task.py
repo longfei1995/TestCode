@@ -50,8 +50,34 @@ class ReturnTask:
 
     def see(self, front=False, beforeInput=False):
         view = self.io.see(front=front)
+        # 只在回点过程中处理遮挡，持续监测时不关闭玩家手动打开的菜单。
+        if not self.completed and view.systemOptions():
+            view = self.closeSystemOptions()
         self.checkTrip(view, beforeInput)
         return view
+
+    def closeSystemOptions(self):
+        """在输入锁内重新确认菜单，直接采集复核帧，避免递归发送 ESC。"""
+        io = self.io
+        with io.exclusive():
+            view = io.see(front=io.foreground)
+            if view.systemOptions():
+                self.checkTrip(view, beforeInput=True)
+                io.key("ESC")
+                io.report("检测到系统选项菜单，已发送 ESC，等待菜单关闭")
+                closed = 0
+            else:
+                # 等待输入锁期间可能已手动关闭，仍须再取一帧排除漏检。
+                closed = 1
+
+        for _ in range(6):
+            io.wait(0.3)
+            view = io.see()
+            closed = 0 if view.systemOptions() else closed+1
+            if closed >= 2:
+                io.report("已连续确认系统选项菜单关闭")
+                return view
+        raise Uncertain("系统选项菜单仍未确认关闭，已暂停，请手动关闭后重试")
 
     def checkTrip(self, view, beforeInput):
         if self.travelDeadline is not None and time.monotonic() >= self.travelDeadline:
@@ -285,8 +311,79 @@ class ReturnTask:
             io.report(f"已核对目标 {self.target}，已前台点击“移动” {panel.move.point()}，等待坐标变化")
             return True
 
+    def waitMountChange(self, baseline, position):
+        """切换后等待读条。连续两帧确认同一个增减结果，状态不明时不再发键。"""
+        io = self.io
+        previous = None
+        for _ in range(10):
+            io.wait(0.85)
+            view = self.see()
+            if view.position() != position:
+                raise Uncertain("验证上下马时位置变化或无法确认，已停止切换")
+            state = view.mountState()
+            bar = view.statusBar()
+            index = baseline.changedSlot(bar)
+            if index is None:
+                if bar and not baseline.sameIcons(bar):
+                    raise Uncertain("状态栏同时发生其他变化，无法确认上下马，未继续按键")
+                previous = None
+                continue
+            mounted = len(bar.tiles) > len(baseline.tiles)
+            if state is not None and state != mounted:
+                raise Uncertain("状态栏增减与骑乘识别结果冲突，已停止切换")
+            if bar.sameIcons(previous):
+                io.report(f"状态图标 {len(baseline.tiles)} → {len(bar.tiles)}，"
+                          f"第 {index+1} 格{'新增' if mounted else '移除'}，已连续确认{'骑乘' if mounted else '步行'}")
+                return mounted, bar, index
+            previous = bar
+        raise Uncertain("上下马后未确认状态图标稳定增减，可能读条被打断，未继续按键")
+
+    def probeMount(self, before, wanted, key):
+        """仅在有切换需求且静态判断不明时试按一次。若方向相反，复核后切回。"""
+        io = self.io
+        position = before.position()
+        initial = before.statusBar()
+        self.riding = None
+        if not initial or position[1] is None:
+            io.report("坐标或状态栏不完整，跳过上下马验证")
+            return False
+        io.wait(0.4)
+        with io.exclusive():
+            view = self.see(front=io.foreground, beforeInput=True)
+            if (view.position() != position or view.mountState() is not None or view.travelBlocked()
+                    or not initial.sameIcons(view.statusBar())):
+                io.report("位置、骑乘或状态栏未能稳定复核，取消试按")
+                return False
+            io.key(key)
+            io.report(f"骑乘未确认，已试按 {key}，比较本角色的 {len(initial.tiles)} 个状态图标")
+        mounted, changed, index = self.waitMountChange(initial, position)
+        if mounted != wanted:
+            io.wait(0.3)
+            with io.exclusive():
+                view = self.see(front=io.foreground, beforeInput=True)
+                if view.position() != position or view.travelBlocked():
+                    raise Uncertain("切回目标骑乘状态前画面发生变化，已取消按键")
+                current = view.mountState()
+                bar = view.statusBar()
+                if initial.sameIcons(bar) and current != mounted:
+                    io.report("状态栏已自行恢复，跳过切回按键，继续复核")
+                elif changed.sameIcons(bar) and current != wanted:
+                    # 避免识别期间自然落马后又上马。移除末格时检查最后一个仍可见的图标。
+                    slot = changed.boxes[min(index, len(changed.boxes)-1)]
+                    if not io.unchanged(slot):
+                        raise Uncertain("状态图标已变化，取消切回按键")
+                    io.key(key)
+                    io.report(f"试按结果与目标相反，已发送 {key} 切回{'骑乘' if wanted else '步行'}")
+                else:
+                    raise Uncertain("切回前骑乘状态或图标发生变化，已取消按键")
+            mounted, restored, _ = self.waitMountChange(changed, position)
+            if mounted != wanted or not initial.sameIcons(restored):
+                raise Uncertain("未恢复到试按前的状态栏，已停止切换")
+        self.riding = mounted
+        return True
+
     def changeMount(self, wanted, scene, xy=None):
-        """上下马共用一个切换键。只有两次确认当前状态相反，才能发送一次。"""
+        """能直接辨认时优先复核当前状态，无法辨认时用同一角色按键前后的图标变化验证。"""
         io = self.io
         action = "上马" if wanted else "下马"
         key = self.role["actions"]["dismount"]["key"]
@@ -305,6 +402,8 @@ class ReturnTask:
                 if state is not None:
                     break
             else:
+                if not attempt and before.mountProfile and (before.missingMountName or "坐骑状态" not in before.hits):
+                    return self.probeMount(before, wanted, key)
                 reason = getattr(before, "mountReason", "") or "坐骑状态未确认"
                 io.report(f"{reason}，跳过{action}键")
                 self.riding = None
@@ -329,10 +428,20 @@ class ReturnTask:
                 if view.travelBlocked():
                     io.report(f"{blockReason(view)}，暂不{action}")
                     return False
+                if not wanted and (before.missingMountName or view.missingMountName):
+                    # 被围攻时可能在识别期间自然落马。发键前再看图标内部，避免反向上马。
+                    icon = view.stableMountIcon(before)
+                    if not icon or not io.unchanged(icon):
+                        self.riding = None
+                        io.report("头顶名称被遮挡，坐骑图标未能稳定复核，取消下马键")
+                        return False
+                    io.report("头顶名称被遮挡，已连续确认状态栏坐骑图标")
                 io.key(key)
                 io.report(f"{action} · 已发送 {key} · 第 {attempt+1} 次，等待连续两帧确认")
             # 读条时其余角色仍能操作。状态不明时不能靠重复切换试探。
             previous = None
+            previousBar = None
+            baseline = view.statusBar() if view.mountProfile else None
             checks = 8 if wanted else 4
             for i in range(checks+1):
                 if i == checks and previous != wanted:
@@ -340,6 +449,20 @@ class ReturnTask:
                 io.wait(1)
                 check = self.see()
                 current = check.mountState()
+                bar = None
+                if (not wanted and current is None and view.mountRow
+                        and check.position() == (scene, xy) and check.confirmsDismount(view)):
+                    current = False
+                    io.report("坐骑图标已消失，左侧图标未动、右侧图标已补位")
+                elif current is None and baseline and check.position() == (here, pos):
+                    # 发键前人物名清晰、发键后被挡住时，也可从状态栏验证本次切换。
+                    bar = check.statusBar()
+                    if (baseline.changedSlot(bar) is not None
+                            and (len(bar.tiles) > len(baseline.tiles)) == wanted):
+                        current = wanted
+                        if previousBar and not previousBar.sameIcons(bar):
+                            previous = None
+                previousBar = bar
                 if current == wanted and previous == wanted:
                     here, pos = check.position()
                     if here != scene or (xy is not None and pos != xy):
@@ -364,7 +487,7 @@ class ReturnTask:
         view = self.see()
         if not self.stillStopped(view, position):
             return False
-        if view.mountState() is False:
+        if view.mountState() is not True:
             self.changeMount(True, scene, xy)
         # 上马读条或等待输入锁期间，可能已解除控制并自行继续寻路。
         view = self.see()
@@ -485,35 +608,78 @@ class ReturnTask:
         state = view.battleState()
         if state in ("冲突", "受限"):
             raise Uncertain(view.battleReason + "，已暂停开战")
-        return state
+        return state if view.battleButton else "未确认"
 
-    def battleFrames(self, sent):
-        """提示可能很短，按键后先采两帧再做 OCR，以取帧时间计算等待时长。"""
+    def openBattle(self, retry=False):
+        """每一步都在前台重新定位。按钮未确认时不回退到上一步，也不重复点击图标。"""
+        io = self.io
+        opened = selected = retry
+        previous = None
+        for sample in range(8):
+            if sample:
+                io.wait(0.35)
+            with io.exclusive():
+                view = self.see(front=True, beforeInput=True)
+                if view.position() != (self.scene, self.target):
+                    raise Uncertain("开战前无法确认目标位置，已暂停")
+                # 召宠或技能窗口可能遮住人物名，只有明确重新骑乘才中止。
+                if view.mountState() is True:
+                    raise Uncertain("开战前检测到重新骑乘，已暂停")
+                if view.panel():
+                    raise Uncertain("开战前自动寻路面板仍打开，已暂停")
+                state = self.battleStatus(view)
+                if view.battleButton:
+                    selected = True
+                    if state == "已开启":
+                        io.report("已显示“关闭自动战斗”，保持当前状态并复核")
+                        return False
+                    # OCR 框的边缘可能抖动，要求两帧的中心落在同一按钮内。
+                    x, y = view.battleButton.point()
+                    if (state == "已关闭" and previous
+                            and abs(previous.point()[0]-x) < previous.w/4
+                            and abs(previous.point()[1]-y) < previous.h/2):
+                        if not io.unchanged(view.battleButton):
+                            io.report("开战按钮画面已变化，取消本次点击，重新识别")
+                            previous = None
+                            continue
+                        io.click(view.battleButton.point())
+                        io.report("已点击“开启自动战斗”，等待按钮变为“关闭自动战斗”")
+                        return True
+                    previous = view.battleButton if state == "已关闭" else None
+                    continue
+                previous = None
+                if selected or view.battleVisible:
+                    selected = True
+                elif view.battleTab:
+                    io.click(view.battleTab.point())
+                    io.report("已点击技能面板的“战斗”选项卡")
+                    selected = True
+                elif view.skillVisible:
+                    opened = True
+                elif not opened:
+                    icon = view.skillIcon()
+                    if icon:
+                        io.click(icon.point())
+                        io.report("已点击技能图标，等待技能面板")
+                        opened = True
+                    elif sample:
+                        raise Uncertain("未找到底部技能图标，请检查工具栏是否被遮挡")
+        if selected:
+            raise Uncertain("无法复核自动战斗设置和开关按钮，已暂停")
+        raise Uncertain("未确认技能面板的“战斗”选项卡，已暂停")
+
+    def verifyBattle(self, clicked):
+        """同图追怪允许移动。只用设置面板的按钮确认结果，避免把短暂提示当作开关。"""
         io = self.io
         start = time.monotonic()
-        if sent:
-            io.wait(0.1)
-            first = io.see()
-            firstTime = time.monotonic()
-            io.wait(0.2)
-            second = io.see()
-            secondTime = time.monotonic()
-            yield first, firstTime-start
-            yield second, secondTime-start
-        for index in range(16):
-            # 高分辨率或多角色排队时 OCR 可能已耗尽等待时间，仍给延迟反馈一次双帧复核。
-            if index >= 2 and time.monotonic() - start >= 6:
+        previous = None if clicked else "已开启"
+        seenOn = not clicked
+        for index in range(12):
+            if index >= 3 and time.monotonic()-start >= 6:
                 break
-            io.wait(0.2)
-            yield io.see(), time.monotonic()-start
-
-    def verifyBattle(self, previous):
-        """允许开战后追怪移动。只在连续确认关闭时允许一次恢复，未知不能重按开关键。"""
-        io = self.io
-        seenOn = previous == "已开启"
-        for view, elapsed in self.battleFrames(sent=not seenOn):
-            io.wait()
-            self.checkTrip(view, beforeInput=True)
+            io.wait(0.3)
+            view = self.see(beforeInput=True)
+            elapsed = time.monotonic()-start
             scene, _ = view.position()
             if scene and scene != self.scene:
                 raise Uncertain("确认自动战斗时地图发生变化")
@@ -522,46 +688,26 @@ class ReturnTask:
                 state = "未确认"
             if state == "已开启":
                 if view.mountState() is True:
-                    raise Uncertain("自动战斗提示与骑乘状态冲突，请检查")
+                    raise Uncertain("自动战斗与骑乘状态冲突，请检查")
                 if previous == state:
                     io.wait()
                     io.report("已连续确认自动战斗开启 · " + view.battleReason)
                     return True
                 seenOn = True
-            # 面板可能短暂保留按键前的按钮，先给游戏时间响应。
+            # 点击后给游戏留出响应时间。出现过“关闭自动战斗”后绝不补点。
             if state == previous == "已关闭" and not seenOn and elapsed >= 1.5:
                 return False
             previous = state
-        raise Uncertain("未连续确认自动战斗开启，已暂停，避免重复按键关闭战斗")
+        raise Uncertain("未连续确认“关闭自动战斗”按钮，已暂停，避免误关战斗")
 
-    def startBattle(self, key):
-        io = self.io
-        for attempt in range(2):
-            if attempt:
-                io.report("连续检测到自动战斗关闭，复核位置与坐骑后重试")
-                if not self.changeMount(False, self.scene, self.target):
-                    raise Uncertain("重试开战前无法确认步行，已暂停")
-            with io.exclusive():
-                view = self.see(front=io.foreground, beforeInput=True)
-                if view.position() != (self.scene, self.target):
-                    raise Uncertain("开战前无法确认目标位置，已暂停")
-                # 本轮已确认下马。召宠可能遮住人物名，只有明确重新骑乘才中止。
-                if view.mountState() is True:
-                    raise Uncertain("开战前检测到重新骑乘，已暂停")
-                if view.panel():
-                    raise Uncertain("开战前自动寻路面板仍打开，未发送开战键")
-                state = self.battleStatus(view)
-                if state == "已开启":
-                    io.report("检测到自动战斗已开启，复核中")
-                else:
-                    if (attempt or self.restoringBattle) and state != "已关闭":
-                        raise Uncertain("无法复核自动战斗已关闭，取消重试")
-                    io.report(f"开启自动战斗 · {key} · 第 {attempt+1} 次")
-                    io.key(key)
-                    state = "未确认"
-            if self.verifyBattle(state):
-                return
-        raise Uncertain("重试后自动战斗仍为关闭，已暂停")
+    def startBattle(self):
+        if self.verifyBattle(self.openBattle()):
+            return
+        self.io.report("连续检测到自动战斗关闭，复核位置与坐骑后重试")
+        if not self.changeMount(False, self.scene, self.target):
+            raise Uncertain("重试开战前无法确认步行，已暂停")
+        if not self.verifyBattle(self.openBattle(retry=True)):
+            raise Uncertain("重试后自动战斗仍为关闭，已暂停")
 
     def closeArrivalPanel(self):
         """到点下马后再收起寻路面板，不在行走中发送 ESC。"""
@@ -588,7 +734,7 @@ class ReturnTask:
             if closed >= 2:
                 io.report("已连续确认自动寻路面板关闭")
                 return
-        raise Uncertain("自动寻路面板仍未确认关闭，请手动收起后重试，未发送开战键")
+        raise Uncertain("自动寻路面板仍未确认关闭，请手动收起后重试，未执行开战操作")
 
     def finish(self):
         io = self.io
@@ -604,12 +750,12 @@ class ReturnTask:
                 io.report("召唤宠物 · " + summon["key"])
                 io.key(summon["key"])
             io.wait(0.8)
-        self.startBattle(actions["battle"]["key"])
+        self.startBattle()
         self.setPhase("monitoring", "已开启")
         io.report("已到达目标，回点完成，继续监测")
 
     def monitorBattle(self, view, xy):
-        """战斗中允许追怪。没有提示不表示已经关闭。"""
+        """战斗中允许追怪。未看到设置面板按钮时不触发回点。"""
         io = self.io
         state = self.battleStatus(view)
         self.setPhase("monitoring", state)

@@ -20,6 +20,15 @@ kRoutes = {label: scene for scene in ("地府", "大理", *kMaps)
 kDialog = (0.24, 0.20, 0.76, 0.80)
 kWideDialog = (0.15, 0.1, 0.85, 0.9)
 kWorld = (0.04, 0.04, 0.96, 0.97)
+kSkillTitles = ("普通技能", "门派技能", "盟会技能", "生活技能", "自动战斗设置")
+
+# 技能栏金色剑形图标的 16×16 灰度特征，每格只保留平均亮度的高四位。
+kSkillLuma = np.array([int(v, 16)*16+8 for v in (
+    "0000111113212100" "0112342243774410" "0124463476622510" "1324888886456420"
+    "0343897757494221" "01549457e44a6631" "02598258c5a99520" "0239627412338851"
+    "023858a7a2228631" "0238798656179631" "02489ee764396321" "0147cef477ba7431"
+    "0147ee9679753321" "025aef6a77422110" "025deb9984321100" "0137657331110000"
+)], np.uint8).reshape(16, 16)
 
 # 仅匹配完整状态句。单独的“开启自动战斗”是操作按钮，不能用作成功提示。
 kBattleOn = re.compile(
@@ -57,6 +66,40 @@ class Box:
 
 class Uncertain(RuntimeError):
     """缺少依据时中止当前角色，避免在错位窗口继续操作。"""
+
+
+@dataclass
+class StatusBar:
+    """按从左至右、从上至下的顺序保存这一帧的状态格，不保存计时文字。"""
+    profile: tuple
+    boxes: list
+    tiles: list
+    mountIndex: int | None
+
+    def sameIcons(self, other):
+        return (other is not None and self.profile == other.profile
+                and len(self.tiles) == len(other.tiles)
+                and all(tileDifference(a, b) <= 8 for a, b in zip(self.tiles, other.tiles)))
+
+    def changedSlot(self, other):
+        """只有增减一格且剩下的图标依次一致，才能把变化归到一个位置。"""
+        if other is None or self.profile != other.profile or abs(len(self.tiles)-len(other.tiles)) != 1:
+            return None
+        short, long = (self, other) if len(self.tiles) < len(other.tiles) else (other, self)
+        if short.mountIndex is not None:
+            return None
+        matches = []
+        for index in range(len(long.tiles)):
+            rest = long.tiles[:index]+long.tiles[index+1:]
+            if all(tileDifference(a, b) <= 8 for a, b in zip(short.tiles, rest)):
+                matches.append(index)
+        if len(matches) == 1 and long.mountIndex in (None, matches[0]):
+            return matches[0]
+        return None
+
+
+def tileDifference(a, b):
+    return cv2.norm(a, b, cv2.NORM_L1)/a.size
 
 
 @dataclass(frozen=True)
@@ -135,7 +178,14 @@ class ReturnVision:
         self.focus = None
         self.mapName = None
         self.mountReason = ""
+        self.mountRow = None
+        self.mountProfile = None
+        self.missingMountName = False
         self.battleReason = ""
+        self.battleButton = None
+        self.battleTab = None
+        self.skillVisible = False
+        self.battleVisible = False
         self.blockReason = ""
         self.worldVisible = False
         self.snowCandidates = set()
@@ -233,8 +283,8 @@ class ReturnVision:
             values.append(int(value))
         return tuple(values)
 
-    def splitDigits(self, raw, box):
-        """小地图两栏被连读时，按金色数字之间的空白分栏，复读结果须与原串逐位一致。"""
+    def readDigitFields(self, box):
+        """按小地图金色数字之间唯一的宽空隙分栏，分别复读。"""
         if box.w < 2.5*box.h or self.clip(box) != box:
             return None
         gold = cv2.inRange(self.crop(box), (0, 155, 200), (190, 255, 255))
@@ -245,17 +295,50 @@ class ReturnVision:
         if len(gaps) != 1:
             return None
         pad = round(box.h/6)
-        values = []
+        fields = []
         for group in np.split(columns, [gaps[0]+1]):
             x = box.x+int(group[0])-pad
             width = int(group[-1]-group[0])+1+2*pad
-            value = self.single(Box(x, box.y, width, box.h))
+            field = Box(x, box.y, width, box.h)
+            value = self.single(field)
             if not re.fullmatch(r"\d{1,3}", value):
                 return None
-            values.append(value)
-        if "".join(values) == raw:
-            return int(values[0]), int(values[1])
+            fields.append((value, field))
+        return fields
+
+    def splitDigits(self, raw, box):
+        """两栏被连读时，复读结果须与原串逐位一致。"""
+        fields = self.readDigitFields(box)
+        if fields:
+            (x, _), (y, _) = fields
+            if x+y == raw:
+                return int(x), int(y)
         return None
+
+    def recoverDigits(self, title, raw, known):
+        """只检出一栏时，沿该行重新分栏，原读数须在原位，漏检栏加留白再核对。"""
+        if not (title.y+title.h <= known.y < title.y+2*title.h
+                and 0.5*title.h <= known.h <= title.h and len(raw) <= 3):
+            return None
+        center = title.point()[0]
+        row = Box(center-3*title.h, known.y, 6*title.h, known.h)
+        fields = self.readDigitFields(row)
+        if not fields:
+            return None
+        (x, left), (y, right) = fields
+        if (left.x <= row.x or right.x+right.w >= row.x+row.w
+                or right.x-left.x-left.w > 3*row.h):
+            return None
+        anchor = known.point()[0]
+        if left.x <= anchor < left.x+left.w and x == raw:
+            value, missing = y, right
+        elif right.x <= anchor < right.x+right.w and y == raw:
+            value, missing = x, left
+        else:
+            return None
+        if self.single(Box(missing.x-1, row.y-1, missing.w+2, row.h+2)) != value:
+            return None
+        return (int(x), int(y)), Box(left.x, row.y, right.x+right.w-left.x, row.h)
 
     def header(self, box):
         words = self.words(box, 4 if box.w <= 220 else 3)
@@ -309,6 +392,10 @@ class ReturnVision:
         if len(aligned) == 1:
             return aligned[0]
         if len(names) == 1 and not pairs:
+            if len(numbers) == 1:
+                recovered = self.recoverDigits(names[0][1], *numbers[0])
+                if recovered:
+                    return (*names[0], *recovered)
             return (*names[0], None, None)
         return None
 
@@ -390,6 +477,7 @@ class ReturnVision:
             b, g, r = cv2.split(side.astype(np.int16))
             return np.mean((g-b > 6) & (r >= g-8) & (r > 85) & (b > 25)) >= 0.2
 
+        matches = []
         for reference in kMountBgr:
             error = np.zeros((height, width), np.float32)
             for i, color in enumerate(reference):
@@ -402,8 +490,112 @@ class ReturnVision:
             tile = strip[y:y+28, x:x+28]
             sides = (tile[:2], tile[-2:], tile[:, :2], tile[:, -2:])
             if sum(map(hasBorder, sides)) >= 3:
-                return Box(area.x+round(x*scale), area.y+round(y*scale), round(28*scale), round(28*scale))
-        return None
+                icon = Box(area.x+round(x*scale), area.y+round(y*scale), round(28*scale), round(28*scale))
+                # 同一图标相邻几个像素都可能命中，分开的第二个候选不能用于遮挡判断。
+                ys, xs = np.where(error <= reference.size * 16**2)
+                uniqueHit = np.ptp(xs) < 8 and np.ptp(ys) < 8
+                matches.append((icon, uniqueHit and score <= reference.size * 10**2))
+        if not matches:
+            return None
+        icon, strong = matches[0]
+        if self.mountProfile and len(matches) == 1 and strong:
+            left = self.statusTile(icon, -1, scale)
+            right = self.statusTile(icon, 1, scale)
+            if left is not None and right is not None and tileDifference(left, right) > 20:
+                self.mountRow = (icon, left, right)
+        return icon
+
+    def statusTile(self, icon, offset, scale):
+        """状态栏图标宽 28、间隔 3 个界面单位。先核实四边，再取内部颜色。"""
+        x = icon.x + round(31*offset*scale)
+        box = Box(x, icon.y, icon.w, icon.h)
+        if self.clip(box) != box:
+            return None
+        tile = self.crop(box)
+        border = cv2.inRange(tile, (40, 80, 100), (165, 200, 225))
+        # 奇数宽窗口归一化时可能有一个像素偏移。
+        pad = max(2, round(1.5*scale))
+        sides = (border[:pad], border[-pad:], border[:, :pad].T, border[:, -pad:].T)
+        if any(side.max(axis=0).mean() < 0.85*255 for side in sides):
+            return None
+        return cv2.resize(tile[pad:-pad, pad:-pad], (8, 8), interpolation=cv2.INTER_AREA)
+
+    def statusBar(self):
+        """从小地图左侧第一格的金边对齐六列，逐行读到空行，缺格时放弃比较。"""
+        self.mountState()
+        if not self.mountProfile:
+            return None
+        scale, name = self.mountProfile
+        size = round(28*scale)
+        area = self.search("状态栏起点", Box(self.w-round(474*scale), round(52*scale),
+                                          round(56*scale), round(56*scale)))
+        if min(area.w, area.h) < size:
+            return None
+        mask = cv2.inRange(self.crop(area), (40, 80, 100), (165, 200, 225))
+        rim = np.ones((size, size), np.float32)
+        width = max(1, round(scale))
+        rim[width:-width, width:-width] = 0
+        scores = cv2.matchTemplate(mask.astype(np.float32)/255, rim, cv2.TM_CCORR)
+        _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+        if score < 0.6*rim.sum():
+            return None
+        x, y = area.x+dx, area.y+dy
+        boxes, tiles = [], []
+        gap = False
+        row = 0
+        while y+round(42*row*scale)+size <= self.h:
+            start = Box(x, y+round(42*row*scale), size, size)
+            count = len(tiles)
+            for column in range(6):
+                tile = self.statusTile(start, column, scale)
+                if tile is None:
+                    gap = True
+                    continue
+                if gap:
+                    return None
+                boxes.append(Box(x+round(31*column*scale), start.y, size, size))
+                tiles.append(tile)
+            if len(tiles) == count:
+                break
+            row += 1
+        if not tiles or not gap:
+            return None
+        mountIndex = None
+        if icon := self.hits.get("坐骑状态"):
+            a, b = icon.point()
+            for i, box in enumerate(boxes):
+                if box.x <= a < box.x+size and box.y <= b < box.y+size:
+                    mountIndex = i
+                    break
+            if mountIndex is None:
+                return None
+        return StatusBar((self.w, self.h, scale, name, x, y), boxes, tiles, mountIndex)
+
+    def stableMountIcon(self, before):
+        """同一角色、同一格连续命中后，取不含边缘背景的区域供发键前复核。"""
+        if not self.mountRow or not before.mountRow or self.mountProfile != before.mountProfile:
+            return None
+        icon, left, right = self.mountRow
+        old, oldLeft, oldRight = before.mountRow
+        if (icon != old or tileDifference(left, oldLeft) > 8
+                or tileDifference(right, oldRight) > 8):
+            return None
+        pad = round(icon.w/14)
+        return Box(icon.x+pad, icon.y+pad, icon.w-2*pad, icon.h-2*pad)
+
+    def confirmsDismount(self, before):
+        """只在发送下马键后使用。左邻不动、右邻补位才证明原坐骑状态已移除。"""
+        if (not self.missingMountName or not before.mountRow or not self.mountProfile
+                or self.mountProfile != before.mountProfile or "坐骑状态" in self.hits
+                or (self.w, self.h) != (before.w, before.h)):
+            return False
+        icon, left, right = before.mountRow
+        scale, _ = self.mountProfile
+        for offset, expected in ((-1, left), (0, right)):
+            tile = self.statusTile(icon, offset, scale)
+            if tile is None or tileDifference(tile, expected) > 8:
+                return False
+        return True
 
     def matchNames(self, purple, area, scale, portrait, name):
         cx = self.w//2
@@ -472,16 +664,26 @@ class ReturnVision:
                 found[0] = Box(b.x, a.y, b.w, a.h)
                 outlines.clear()
         found.extend(outlines)
-        if len(found) != 1:
-            self.mountReason = "未匹配到本人头顶名称" if not found else "出现多个同名目标"
+        if len(found) > 1:
+            self.mountReason = "出现多个同名目标"
+            return None
+        if paired:
+            self.mountProfile = (scale, name)
+        icon = self.mountIcon(scale)
+        if icon:
+            self.hits["坐骑状态"] = icon
+        if not found:
+            self.missingMountName = True
+            if self.mountRow:
+                self.mountReason = "头顶名称被遮挡，头像双条、坐骑图标与相邻状态格吻合"
+                return True
+            self.mountReason = "未匹配到本人头顶名称"
             return None
         box = found[0]
         self.hits["人物名"] = box
         lift = cy-box.y-box.h/2
         centered = paired and abs(box.point()[0]-cx) <= 6*scale
-        icon = self.mountIcon(scale)
         if icon:
-            self.hits["坐骑状态"] = icon
             # 大字号远景下骑乘名牌仍可能落在常规步行区间。须同时确认图标、双条和本人中轴。
             # 转身时名牌随坐骑横移，仍须位于 matchNames 限定的中轴附近。
             distant = scale >= 1.5 and paired and lift/scale >= 46 and lift/box.h >= 3.1
@@ -509,42 +711,138 @@ class ReturnVision:
         self.mountReason = "人物高度不在可靠范围内"
         return None
 
+    def skillIcon(self):
+        """只在底部工具栏匹配剑形和金棕色，合并同一图标的不同缩放命中。"""
+        area = self.search("技能图标", Box(0, max(0, self.h-100), self.w, 100))
+        gray = cv2.cvtColor(self.crop(area), cv2.COLOR_BGR2GRAY)
+        found = []
+        for size in (26, 32, 40, 48, 56, 64, 72, 80):
+            if size > min(gray.shape):
+                continue
+            pattern = cv2.resize(kSkillLuma, (size, size))
+            scores = cv2.matchTemplate(gray, pattern, cv2.TM_CCOEFF_NORMED)
+            peaks = (scores >= 0.79) & (scores == cv2.dilate(scores, np.ones((5, 5), np.uint8)))
+            for y, x in zip(*np.where(peaks)):
+                box = Box(int(x), area.y+int(y), size, size)
+                b, g, r, _ = cv2.mean(self.crop(box))
+                if r-g > 15 and g-b > 20:
+                    found.append((float(scores[y, x]), box))
+        if found:
+            best = max(found, key=lambda item: item[0])[1]
+            x, y = best.point()
+            for _, box in found:
+                a, b = box.point()
+                if abs(a-x)+abs(b-y) > best.w/3:
+                    raise Uncertain("检测到多个技能图标，无法确认唯一目标")
+            self.hits["技能图标"] = best
+            return best
+        return None
+
+    def skillWords(self):
+        """技能窗口可贴着左上角。沿金色标题栏定位，再按标题宽度找底部控件。"""
+        gold = cv2.inRange(self.image, (0, 95, 150), (150, 255, 255))
+        lines = cv2.morphologyEx(gold, cv2.MORPH_OPEN, np.ones((1, 101), np.uint8))
+        for contour in cv2.findContours(lines, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            x, y, w, h = cv2.boundingRect(contour)
+            # 两种标题栏的长宽比约为 42 和 77，滤掉按钮边线、头像边框等。
+            if not (3 <= h <= 14 and 28 <= w/h <= 112 and 15 < y < self.h-220):
+                continue
+            bar = Box(x, y+h-52, w, 55)
+            for raw, title in self.words(bar):
+                name = normalize(raw)
+                if name not in kSkillTitles:
+                    continue
+                yield name, title
+                cx, cy = title.point()
+                if name == "自动战斗设置":
+                    # 按钮中心在标题中心右下方，截图中的偏移约为 (100, 873)。
+                    scale = title.w/230
+                    row = Box(cx-round(25*scale), cy+round(790*scale),
+                              round(255*scale), round(160*scale))
+                else:
+                    scale = title.w/156
+                    row = Box(cx-round(155*scale), cy+round(570*scale),
+                              round(300*scale), round(155*scale))
+                yield from self.words(self.search("技能面板", row))
+
     def battleState(self):
-        """只核对本帧中央提示或同一设置面板内的按钮。"""
+        """中央提示可供巡检。只有同一面板内的完整按钮才提供点击位置。"""
+        if "battle" not in self.cache:
+            self.cache["battle"] = self.detectBattle()
+        return self.cache["battle"]
+
+    def detectBattle(self):
         region = self.search("自动战斗", kWideDialog if self.h >= 600 else (0, 0, 1, 1))
-        titles, buttons, signals = [], [], []
-        for raw, box in self.words(region):
-            text = normalize(raw).rstrip("!。.")
-            if text == "自动战斗设置":
-                titles.append(box)
+        words = list(self.words(region))
+        # 两个搜索区可能读到同一行，不把相邻的两个不同控件合并。
+        for raw, box in self.skillWords():
+            x, y = box.point()
+            if not any(normalize(t) == normalize(raw) and abs(b.point()[0]-x) < box.w/2
+                       and abs(b.point()[1]-y) < box.h/2 for t, b in words):
+                words.append((raw, box))
+        titles, buttons, signals, tabs, life = [], [], [], [], []
+        for raw, box in words:
+            text = normalize(raw)
+            if text in kSkillTitles:
+                titles.append((text, box))
+            elif text == "战斗":
+                tabs.append(box)
+            elif text == "生活":
+                life.append(box)
             elif text in ("开启自动战斗", "关闭自动战斗"):
                 buttons.append((text, box))
             elif re.search(r"(?:该|当前)场景中?(?:无法|不能)(?:使用|开启)自动战斗", text):
                 signals.append(("受限", text, box))
             elif (abs(box.point()[0]-self.w/2) <= self.w*0.08 and
                   self.h*0.1 <= box.point()[1] <= self.h*0.65):
+                text = text.rstrip("!。.")
                 if kBattleOn.fullmatch(text):
                     signals.append(("已开启", text, box))
                 elif kBattleOff.fullmatch(text):
                     signals.append(("已关闭", text, box))
 
-        # 面板标题与按钮近乎同轴，垂直间距约为按钮文字宽度的五倍。
-        if len(titles) == len(buttons) == 1:
-            title = titles[0]
+        if len(buttons) > 1 or len(titles) > 1:
+            self.battleReason = "自动战斗设置或开关按钮不唯一"
+            return "冲突"
+        self.skillVisible = bool(titles or buttons)
+        self.battleVisible = bool(buttons) or bool(titles and titles[0][0] == "自动战斗设置")
+        if titles:
+            name, title = titles[0]
+            self.hits["技能标题"] = title
+        if titles and name == "自动战斗设置" and buttons:
             text, button = buttons[0]
-            if (abs(title.point()[0]-button.point()[0]) <= button.w*0.45 and
+            if (-0.25*button.w <= button.point()[0]-title.point()[0] <= button.w*0.9 and
                     3.8*button.w <= button.y-title.y <= 6.2*button.w):
                 state = "已开启" if text == "关闭自动战斗" else "已关闭"
-                signals.append((state, "设置面板显示“" + text + "”", button))
-                self.hits["战斗设置"] = title
+                signals.insert(0, (state, "设置面板显示“" + text + "”", button))
+                self.battleButton = button
+        elif titles and not self.battleVisible:
+            # 必须与“生活”同排，避免点到说明文字中的“战斗”。
+            for tab in tabs:
+                x, y = tab.point()
+                if (abs(x-title.point()[0]) < title.w and 3.2*title.w < y-title.y < 5*title.w
+                        and any(tab.w < x-b.point()[0] < 2.2*tab.w
+                                and abs(y-b.point()[1]) < tab.h/2 for b in life)):
+                    if self.battleTab:
+                        self.battleReason = "战斗选项卡不唯一"
+                        return "冲突"
+                    self.battleTab = self.hits["战斗选项卡"] = tab
         states = {state for state, _, _ in signals}
-        if len(states) > 1 or len(buttons) > 1 or len(titles) > 1:
-            self.battleReason = "自动战斗提示冲突或面板不唯一"
+        if len(states) > 1:
+            self.battleButton = None
+            self.battleReason = "自动战斗提示与开关状态冲突"
             return "冲突"
         if signals:
             state, self.battleReason, self.hits["战斗提示"] = signals[0]
+            if self.battleButton and state == "已关闭":
+                self.hits["开启自动战斗"] = self.battleButton
             return state
-        self.battleReason = "未识别到战斗开关提示，可打开自动战斗设置后再预览"
+        if self.battleVisible:
+            self.battleReason = "自动战斗设置标题与开关按钮未能同时确认"
+        elif self.battleTab:
+            self.battleReason = "已找到战斗选项卡"
+        else:
+            self.battleReason = "未识别到战斗开关提示，可打开自动战斗设置后再预览"
         return "未确认"
 
     def travelBlocked(self):
@@ -688,7 +986,7 @@ class ReturnVision:
         return None
 
     def dialogBodies(self, box):
-        # 左侧 NPC 对话框有一块深色正文区。只在其上沿附近找标题、内部找选项。
+        # NPC 对话框和系统选项都有深色正文区。只在其上沿附近找标题、内部找选项。
         gray = cv2.cvtColor(self.crop(box), cv2.COLOR_BGR2GRAY)
         contours, _ = cv2.findContours(cv2.inRange(gray, 0, 65), cv2.RETR_LIST,
                                       cv2.CHAIN_APPROX_SIMPLE)
@@ -697,6 +995,36 @@ class ReturnVision:
             if (w >= 120 and 0.65*w < h < 1.8*w and y > 0.08*w and
                     cv2.contourArea(contour) > 0.8*w*h):
                 yield Box(box.x+x, box.y+y, w, h)
+
+    def systemOptions(self):
+        """先筛选居中的竖长菜单，再核对标题和上下两组按钮，避免每帧都做 OCR。"""
+        cx, cy = self.w//2, self.h//2
+        area = self.clip(Box(cx-300, cy-400, 600, 800))
+        bodies = [b for b in self.dialogBodies(area)
+                  if 1.3*b.w <= b.h <= 1.5*b.w
+                  and abs(b.point()[0]-cx) < 0.08*b.w and abs(b.point()[1]-cy) < 0.1*b.w]
+        if not bodies:
+            return None
+        # 同一块面板的内外边框可能各产生一个轮廓，取内框，排除外侧装饰。
+        body = min(bodies, key=lambda b: b.w)
+        margin = round(0.16*body.w)
+        menu = self.clip(Box(body.x, body.y-margin, body.w, body.h+margin))
+        words = [(normalize(t), b) for t, b in self.words(menu)]
+        labels = [(t, (b.point()[1]-body.y)/body.h) for t, b in words
+                  if abs(b.point()[0]-body.point()[0]) < 0.12*body.w]
+        titles = [t for t, y in labels if t == "系统选项" and -0.12 < y < 0]
+        upper = any(t in ("显示设置", "声音设置", "游戏性设置") and 0.1 < y < 0.46
+                    for t, y in labels)
+        lower = any(t in ("返回登录界面", "退出游戏", "返回游戏") and 0.54 < y < 0.96
+                    for t, y in labels)
+        if not titles and not (upper and lower):
+            return None
+        self.focus = menu
+        if (len(titles) != 1 or not upper or not lower
+                or any(t in ("确定", "确认", "取消", "确定取消", "确认取消") for t, _ in words)):
+            raise Uncertain("系统选项菜单不完整或有其他弹窗，已暂停操作")
+        self.hits["系统选项"] = menu
+        return menu
 
     def dali(self):
         for wide, width in enumerate((320, 620)):

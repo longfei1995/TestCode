@@ -54,6 +54,78 @@ class MountVisionTest(unittest.TestCase):
             self.assertIsNone(view.mountState())
         self.assertIsNone(self.sample(225).mountState())
 
+    def crowded(self, shifted=False):
+        view = self.sample(42)
+        view.image[42:46, 82:196] = (240, 50, 25)
+        view.image[300:360, 580:700] = (0, 0, 220)
+        self.addIcon(view, index=3)
+        for x, color in ((824, (210, 120, 40)), (886, (40, 75, 230))):
+            view.image[63:91, x:x+28] = (85, 125, 150)
+            view.image[65:89, x+2:x+26] = color
+        if shifted:
+            view.image[63:91, 855:883] = view.image[63:91, 886:914]
+            view.image[63:91, 886:914] = 0
+        view.position = lambda: ("汗血岭", (82, 53))
+        view.systemOptions = lambda: None
+        view.travelBlocked = lambda: False
+        return view
+
+    def testCrowdedNeedsUniqueMountAndPairedBars(self):
+        view = self.crowded()
+        self.assertIs(view.mountState(), True)
+        self.assertIn("遮挡", view.mountReason)
+        for missing in ("蓝条", "左邻", "右邻", "重复"):
+            view = self.crowded()
+            if missing == "蓝条":
+                view.image[42:46] = 0
+            elif missing == "左邻":
+                view.image[63:91, 824:852] = 0
+            elif missing == "右邻":
+                view.image[63:91, 886:914] = 0
+            else:
+                self.addIcon(view, index=3, x=948)
+            with self.subTest(missing=missing):
+                self.assertIsNone(view.mountState())
+
+    def testOnlyNeighborShiftProvesDismountWhileObscured(self):
+        before = self.crowded()
+        self.assertTrue(before.mountState())
+        after = self.crowded(shifted=True)
+        self.assertIsNone(after.mountState())
+        self.assertTrue(after.confirmsDismount(before))
+        for change in ("遮挡", "左邻变化", "角色变化", "坐骑换格"):
+            after = self.crowded(shifted=True)
+            if change == "遮挡":
+                after.image[63:91, 855:883] = 0
+            elif change == "左邻变化":
+                after.image[65:89, 826:850] = 100
+            elif change == "角色变化":
+                after.single = lambda _: "小王"
+            else:
+                self.addIcon(after, index=3, x=948)
+            after.mountState()
+            with self.subTest(change=change):
+                self.assertFalse(after.confirmsDismount(before))
+
+    def testCrowdedDismountChecksFreshIconAndTwoFrames(self):
+        role = dict(newRole(), scene="汗血岭", x=82, y=53)
+        for stable, shifts, success in ((True, [True, True], True), (False, [], False),
+                                        (True, [True, False, False, False], False)):
+            io = TravelIO()
+            task = ReturnTask(role, io)
+            frames = [self.crowded(), self.crowded()]
+            for shifted in shifts:
+                frame = self.crowded(shifted=True)
+                if not shifted:
+                    frame.image[63:91, 855:883] = 0
+                frames.append(frame)
+            io.see = Mock(side_effect=frames)
+            io.unchanged = Mock(return_value=stable)
+            self.assertIs(task.changeMount(False, task.scene, task.target), success)
+            io.unchanged.assert_called_once()
+            self.assertEqual(io.keys, ["F10"] if stable else [])
+            self.assertEqual(io.see.call_count, len(frames))
+
     def testIgnoreWrongRegionAndUnframedIcons(self):
         view = self.sample(200)
         self.addIcon(view, border=False)
@@ -166,6 +238,10 @@ class MountVisionTest(unittest.TestCase):
 
 
 class TravelIO:
+    missingMountName = False
+    mountRow = None
+    mountProfile = None
+
     def __init__(self):
         self.now = 0
         self.here = ("雪原", (14, 25))
@@ -180,9 +256,25 @@ class TravelIO:
         self.battleReason = "模拟提示"
         self.panelOpen = False
         self.escapeClosesPanel = True
+        self.menuOpen = False
+
+        self.clicks = []
+        self.skillVisible = False
+        self.battleVisible = False
+        self.battleTab = None
+        self.battleButton = None
+        self.fighting = False
+
+    def skillIcon(self):
+        return Box(10, 10, 20, 20)
+
+    def unchanged(self, box):
+        return box == self.battleButton
 
     def battleState(self):
-        return "已开启" if "L" in self.keys else "未确认"
+        if not self.battleButton:
+            return "未确认"
+        return "已开启" if self.fighting else "已关闭"
 
     def report(self, text):
         self.logs.append(text)
@@ -212,21 +304,177 @@ class TravelIO:
     def panel(self):
         return self.panelOpen
 
+    def systemOptions(self):
+        return self.menuOpen
+
     def key(self, key):
         self.keys.append(key)
         if self.toggle and key == "F10":
             self.mounted = not self.mounted
-        if key == "ESC" and self.escapeClosesPanel:
+        if key == "ESC" and self.menuOpen:
+            self.menuOpen = False
+        elif key == "ESC" and self.escapeClosesPanel:
             self.panelOpen = False
 
     def revive(self):
         return Box(0, 0, 10, 10) if self.dead else None
 
     def click(self, point, double=False):
+        if not self.dead and self.foreground and not double:
+            if point == (20, 20) and not self.skillVisible:
+                self.clicks.append("技能")
+                self.skillVisible = True
+                self.battleTab = Box(30, 30, 20, 20)
+            elif point == (40, 40) and self.battleTab:
+                self.clicks.append("战斗")
+                self.battleVisible = True
+                self.battleTab = None
+                self.battleButton = Box(50, 50, 20, 20)
+            elif point == (60, 60) and self.battleButton:
+                self.clicks.append("开启")
+                self.fighting = True
+            else:
+                raise AssertionError("错误的技能面板点击")
+            return
         if not self.dead or point != (5, 5):
             raise AssertionError("只可点击出窍")
         self.dead = False
         self.here = ("地府", (2, 3))
+
+
+class MountProbeTest(unittest.TestCase):
+    def setUp(self):
+        self.io = TravelIO()
+        role = newRole()
+        role["actions"]["dismount"]["key"] = "F8"
+        self.task = ReturnTask(role, self.io)
+        self.io.unchanged = Mock(return_value=True)
+        self.foot = self.frame("ABCDEFG")
+        self.ride = self.frame("AXBCDEFG")
+        self.io.see = lambda front=False: self.ride if len(self.io.keys)%2 else self.foot
+
+    def frame(self, icons, name="小明"):
+        image = np.zeros((720, 1280, 3), np.uint8)
+        image[33:37, 82:196] = (0, 0, 240)
+        image[42:46, 82:196] = (240, 50, 25)
+        for i, label in enumerate(icons):
+            if label == " ":
+                continue
+            x, y = 820+31*(i%6), 66+42*(i//6)
+            image[y:y+28, x:x+28] = (85, 125, 150)
+            image[y+2:y+26, x+2:x+26] = ((ord(label)*41)%255, 0, 235)
+        view = ReturnVision(image)
+        view.single = lambda _: name
+        view.position = lambda: self.io.here
+        view.systemOptions = lambda: False
+        view.travelBlocked = lambda: self.io.blocked
+        return view
+
+    def testCrossRowShiftAndDifferentCounts(self):
+        for count in (1, 4, 6, 7, 12, 15):
+            letters = "ABCDEFGHIJKLMNOP"[:count]
+            short = self.frame(letters).statusBar()
+            long = self.frame(letters[:1]+"X"+letters[1:]).statusBar()
+            self.assertEqual(len(short.tiles), count)
+            self.assertEqual(len(long.tiles), count+1)
+            self.assertEqual(short.changedSlot(long), 1)
+            self.assertEqual(long.changedSlot(short), 1)
+
+    def testRejectBrokenOrAmbiguousSequence(self):
+        self.assertIsNone(self.frame("A CD").statusBar())
+        initial = self.foot.statusBar()
+        for icons in ("ABCDEFG", "AXCDEFG", "ABXCDEZY", "AABCDEFG", "ABXYCDEFG"):
+            self.assertIsNone(initial.changedSlot(self.frame(icons).statusBar()))
+        self.assertIsNone(initial.changedSlot(self.frame("AXBCDEFG", name="小王").statusBar()))
+
+    def testKnockedOffRemountThenDismount(self):
+        self.assertTrue(self.task.changeMount(False, *self.io.here))
+        self.assertFalse(self.task.riding)
+        self.assertEqual(self.io.keys, ["F8", "F8"])
+        self.assertTrue(any("7 → 8" in line for line in self.io.logs))
+        self.assertTrue(any("8 → 7" in line for line in self.io.logs))
+
+    def testMountedDismountOnce(self):
+        self.io.see = lambda front=False: self.foot if self.io.keys else self.ride
+        self.assertTrue(self.task.changeMount(False, *self.io.here))
+        self.assertEqual(self.io.keys, ["F8"])
+
+    def testWorldAndRecoveryUseSameProbe(self):
+        self.task.worldRoute = Mock()
+        self.task.goToMap(self.io.here[0])
+        self.assertEqual(self.io.keys, ["F8"])
+        self.assertTrue(self.task.riding)
+        self.io.keys.clear()
+        self.task.sendDestination = Mock(return_value=True)
+        self.assertTrue(self.task.resumeTravel(False, self.io.here))
+        self.assertEqual(self.io.keys, ["F8"])
+
+    def testAlreadyMountedReturnsToMount(self):
+        self.io.see = lambda front=False: self.foot if len(self.io.keys)%2 else self.ride
+        self.assertTrue(self.task.changeMount(True, self.io.here[0]))
+        self.assertTrue(self.task.riding)
+        self.assertEqual(self.io.keys, ["F8", "F8"])
+
+    def testProbeRequiresStableOrigin(self):
+        self.io.blocked = True
+        self.assertFalse(self.task.changeMount(True, *self.io.here))
+        self.io.blocked = False
+        self.io.see = Mock(side_effect=[self.foot, self.foot, self.ride])
+        self.assertFalse(self.task.changeMount(True, *self.io.here))
+        self.assertEqual(self.io.keys, [])
+
+    def testNoChangeOrSingleFrameDoesNotTriggerSecondPress(self):
+        for frames in ([self.foot]*10, [self.ride]+[self.foot]*9, [self.frame("ACYZ")]):
+            self.io.keys.clear()
+            self.io.see = Mock(side_effect=[self.foot]*6+frames)
+            with self.assertRaises(Uncertain):
+                self.task.changeMount(False, *self.io.here)
+            self.assertEqual(self.io.keys, ["F8"])
+
+    def testRestorationRequiresFreshEvidence(self):
+        self.io.unchanged.return_value = False
+        with self.assertRaisesRegex(Uncertain, "取消切回"):
+            self.task.changeMount(False, *self.io.here)
+        self.assertEqual(self.io.keys, ["F8"])
+
+    def testKnockedOffAgainBeforeRestoreSkipsSecondKey(self):
+        self.io.see = Mock(side_effect=[self.foot]*6 + [self.ride]*2 + [self.foot]*3)
+        self.assertTrue(self.task.changeMount(False, *self.io.here))
+        self.assertEqual(self.io.keys, ["F8"])
+        self.assertFalse(self.task.riding)
+
+    def testProbeWaitsForCastingAndStopsOnMovement(self):
+        self.io.see = Mock(side_effect=[self.foot]*8 + [self.ride]*2)
+        self.assertTrue(self.task.changeMount(True, *self.io.here))
+        self.assertEqual(self.io.keys, ["F8"])
+        self.io.keys.clear()
+        self.ride.position = lambda: ("雪原", (18, 36))
+        self.io.see = Mock(side_effect=[self.foot]*3 + [self.ride])
+        with self.assertRaisesRegex(Uncertain, "位置变化"):
+            self.task.changeMount(True, *self.io.here)
+        self.assertEqual(self.io.keys, ["F8"])
+
+    def testNameHiddenOnlyAfterNormalMountKey(self):
+        self.foot.mountState()
+        self.foot.mountState = lambda: False
+        self.assertTrue(self.task.changeMount(True, *self.io.here))
+        self.assertEqual(self.io.keys, ["F8"])
+
+    def testRestoreRequiresOriginalIcons(self):
+        wrong = self.frame("AXBCDEF")
+        self.io.see = Mock(side_effect=[self.foot]*6 + [self.ride]*3 + [wrong]*2)
+        with self.assertRaisesRegex(Uncertain, "未恢复"):
+            self.task.changeMount(False, *self.io.here)
+        self.assertEqual(self.io.keys, ["F8", "F8"])
+
+    def testStopDuringProbe(self):
+        def wait(seconds=0):
+            if self.io.keys:
+                raise Stopped()
+        self.io.wait = wait
+        with self.assertRaises(Stopped):
+            self.task.changeMount(False, *self.io.here)
+        self.assertEqual(self.io.keys, ["F8"])
 
 
 class BattleTest(unittest.TestCase):
@@ -264,14 +512,43 @@ class BattleTest(unittest.TestCase):
         self.task.cycle()
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "F5", "L"])
+        self.assertEqual(self.io.keys, ["F10", "F5"])
+        self.assertEqual(self.io.clicks, ["技能", "战斗", "开启"])
+
+    def testSystemOptionsBeforeMountAndPathPanel(self):
+        self.io.menuOpen = self.io.panelOpen = True
+        self.task.cycle()
+        self.assertEqual(self.io.keys, ["ESC", "F10", "ESC"])
+        self.assertTrue(any("连续确认系统选项菜单关闭" in log for log in self.io.logs))
+        self.io.menuOpen = True
+        self.task.cycle()
+        self.assertTrue(self.io.menuOpen)
+        self.assertEqual(self.io.keys.count("ESC"), 2)
+
+    def testOptionsDisappearedBeforeKey(self):
+        self.io.systemOptions = Mock(side_effect=[True, False, False])
+        self.task.see()
+        self.assertEqual(self.io.keys, [])
+
+    def testOptionsNotClosedOrMissedOnce(self):
+        self.io.systemOptions = Mock(side_effect=[True, True, False, True, True, True, True, True])
+        with self.assertRaisesRegex(Uncertain, "系统选项菜单仍未确认关闭"):
+            self.task.cycle()
+        self.assertEqual(self.io.keys, ["ESC"])
+
+    def testStopWhileClosingOptions(self):
+        self.io.menuOpen = True
+        self.io.wait = Mock(side_effect=Stopped)
+        with self.assertRaises(Stopped):
+            self.task.see()
+        self.assertEqual(self.io.keys, ["ESC"])
 
     def testArrivalClosesPathPanelBeforeSummonAndBattle(self):
         self.io.panelOpen = True
         self.role["actions"]["summon"]["enabled"] = True
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "ESC", "F5", "L"])
+        self.assertEqual(self.io.keys, ["F10", "ESC", "F5"])
         self.assertFalse(self.io.panelOpen)
 
     def testArrivalPanelThatStaysOpenPreventsBattle(self):
@@ -299,11 +576,12 @@ class BattleTest(unittest.TestCase):
     def testMonitorRestartsBattleWithoutSummoningAgain(self):
         self.role["actions"]["summon"]["enabled"] = True
         self.task.cycle()
-        self.io.battleState = lambda: "已开启" if self.io.keys.count("L") == 2 else "已关闭"
+        self.io.fighting = False
         self.task.cycle()
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "F5", "L", "L"])
+        self.assertEqual(self.io.keys, ["F10", "F5"])
+        self.assertEqual(self.io.clicks, ["技能", "战斗", "开启", "开启"])
 
     def testMonitorOnlyReturnsAfterConfirmedOff(self):
         self.task.cycle()
@@ -312,11 +590,11 @@ class BattleTest(unittest.TestCase):
         self.task.sendDestination = Mock(side_effect=lambda: setattr(self.io, "here", target))
         self.task.cycle()
         self.task.sendDestination.assert_not_called()
-        self.io.battleState = lambda: "已开启" if self.io.keys.count("L") == 2 else "已关闭"
+        self.io.fighting = False
         self.task.cycle()
         self.task.sendDestination.assert_called_once()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "L", "L"])
+        self.assertEqual(self.io.keys, ["F10"])
 
     def testMonitorIgnoresUnknownOrSingleOff(self):
         self.task.cycle()
@@ -324,21 +602,21 @@ class BattleTest(unittest.TestCase):
         self.task.cycle()
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "L"])
+        self.assertEqual(self.io.keys, ["F10"])
 
     def testMonitorCannotToggleIfEvidenceDisappears(self):
         self.task.cycle()
-        self.io.battleState = Mock(side_effect=["已关闭", "已关闭", "未确认"])
+        self.io.battleState = Mock(side_effect=["已关闭", "已关闭"] + ["未确认"]*8)
         with self.assertRaisesRegex(Uncertain, "无法复核"):
             self.task.cycle()
         self.assertFalse(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "L"])
+        self.assertEqual(self.io.keys, ["F10"])
 
     def testObscuredMountRecoversBeforeBattle(self):
         self.io.mountState = lambda: None if self.io.now < 3 else False
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["L"])
+        self.assertEqual(self.io.keys, [])
 
     def testUnknownOrFailedMountBlocksBattle(self):
         self.io.mounted = None
@@ -357,99 +635,131 @@ class BattleTest(unittest.TestCase):
         self.io.mountState = lambda: None if "F5" in self.io.keys else self.io.mounted
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "F5", "L"])
+        self.assertEqual(self.io.keys, ["F10", "F5"])
 
     def testAlreadyOnDoesNotToggle(self):
         self.io.mounted = False
-        self.io.battleState = lambda: "已开启"
+        self.io.fighting = True
         self.task.cycle()
         self.assertTrue(self.task.completed)
         self.assertEqual(self.io.keys, [])
+        self.assertEqual(self.io.clicks, ["技能", "战斗"])
 
-    def testUnknownAfterPressNeverTogglesAgain(self):
-        self.io.battleState = lambda: "未确认"
-        self.assertPaused(["F10", "L"])
+    def testExistingSkillPanelSkipsIcon(self):
+        self.io.skillVisible = True
+        self.io.battleTab = Box(30, 30, 20, 20)
+        self.task.cycle()
+        self.assertEqual(self.io.clicks, ["战斗", "开启"])
 
-    def testBriefMessageCapturedBeforeSlowOcr(self):
-        def press(key):
-            self.io.keys.append(key)
-            self.io.pressedAt = self.io.now
+    def testNoIconOrMissingTab(self):
+        self.io.skillIcon = lambda: None
+        self.assertPaused(["F10"])
+        self.io.skillVisible = True
+        self.assertPaused(["F10"])
+        self.assertEqual(self.io.clicks, [])
 
-        def capture(front=False):
-            view = Mock(wraps=self.io)
-            view.mapName = "雪原"
-            visible = "L" in self.io.keys and self.io.now - self.io.pressedAt < 0.5
-            def read():
-                self.io.wait(1)
-                return "已开启" if visible else "未确认"
-            view.battleState = read
-            view.battleReason = "短暂提示"
-            return view
+    def testNoSecondClickIfPanelDoesNotOpen(self):
+        self.io.click = Mock()
+        self.assertPaused(["F10"])
+        self.io.click.assert_called_once_with((20, 20))
 
-        self.io.mounted = False
-        self.io.see = capture
-        self.io.key = press
+    def testCentralMessageCannotReplaceButton(self):
+        self.io.battleVisible = True
+        for state in ("已开启", "已关闭", "未确认"):
+            self.io.battleState = lambda: state
+            self.assertPaused(["F10"])
+        self.assertEqual(self.io.clicks, [])
+
+    def testSwitchChangesBeforeClick(self):
+        self.io.battleButton = Box(50, 50, 20, 20)
+        self.io.battleState = Mock(side_effect=["已关闭", "已开启", "已开启"])
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["L"])
+        self.assertEqual(self.io.clicks, [])
+
+    def testSwitchChangesDuringOcr(self):
+        def changed(box):
+            self.io.fighting = True
+            return False
+        self.io.unchanged = changed
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.clicks, ["技能", "战斗"])
+
+    def testMonitorDoesNotReopenHiddenPanelForMessage(self):
+        self.task.cycle()
+        self.io.battleButton = None
+        self.io.battleState = lambda: "已关闭"
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.clicks, ["技能", "战斗", "开启"])
+
+    def testUnknownAfterClickNeverTogglesAgain(self):
+        self.io.battleState = lambda: "未确认" if self.io.fighting else "已关闭"
+        self.assertPaused(["F10"])
+        self.assertEqual(self.io.clicks.count("开启"), 1)
 
     def testOffDisappearsBeforeRetry(self):
         self.io.mounted = False
-        self.io.battleState = lambda: "已关闭" if self.io.now < 4.3 else "未确认"
-        self.assertPaused(["L"])
+        self.io.battleState = lambda: "已关闭" if self.io.now < 5 else "未确认"
+        self.assertPaused([])
+        self.assertEqual(self.io.clicks.count("开启"), 1)
 
     def testSlowOcrStillRechecksDelayedStatus(self):
-        states = iter(["未确认", "未确认", "未确认", "已开启", "已开启"])
+        states = iter(["未确认", "已开启", "已开启"])
         def read():
             self.io.wait(4)
-            return next(states)
-
+            return next(states) if self.io.fighting else "已关闭"
         self.io.battleState = read
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "L"])
+        self.assertEqual(self.io.clicks.count("开启"), 1)
 
     def testSinglePositiveIsNotEnough(self):
-        states = iter(["未确认", "已开启", "未确认"])
-        self.io.battleState = lambda: next(states, "已关闭")
-        self.assertPaused(["F10", "L"])
+        states = iter(["已开启", "未确认"])
+        self.io.battleState = lambda: next(states, "已关闭") if self.io.fighting else "已关闭"
+        self.assertPaused(["F10"])
+        self.assertEqual(self.io.clicks.count("开启"), 1)
 
     def testDelayedSuccessAndChasingOnSameMap(self):
-        states = iter(["已关闭", "已关闭", "已关闭", "未确认", "已开启", "已开启"])
-        self.io.battleState = lambda: next(states)
-        self.io.position = lambda: ("雪原", (10, 11)) if "L" in self.io.keys else self.io.here
+        states = iter(["已关闭", "已关闭", "未确认", "已开启", "已开启"])
+        self.io.battleState = lambda: next(states) if self.io.fighting else "已关闭"
+        self.io.position = lambda: ("雪原", (10, 11)) if self.io.fighting else self.io.here
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "L"])
+        self.assertEqual(self.io.clicks.count("开启"), 1)
 
     def testRecheckAndRetryOnlyWhenOff(self):
-        self.io.battleState = lambda: "已开启" if self.io.keys.count("L") == 2 else "已关闭"
-        self.io.mountState = lambda: self.io.keys == ["L"]
+        self.io.battleState = lambda: "已开启" if self.io.clicks.count("开启") == 2 else "已关闭"
+        self.io.mountState = lambda: self.io.fighting and not self.io.keys
         self.task.cycle()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["L", "F10", "L"])
+        self.assertEqual(self.io.keys, ["F10"])
+        self.assertEqual(self.io.clicks, ["技能", "战斗", "开启", "开启"])
 
     def testTwoFailedAttemptsPause(self):
         self.io.battleState = lambda: "已关闭"
-        self.assertPaused(["F10", "L", "L"])
+        self.assertPaused(["F10"])
+        self.assertEqual(self.io.clicks.count("开启"), 2)
 
-    def testMapChangeAfterPress(self):
-        self.io.position = lambda: ("苏州", (10, 11)) if "L" in self.io.keys else self.io.here
-        self.assertPaused(["F10", "L"])
+    def testMapChangeAfterClick(self):
+        self.io.position = lambda: ("苏州", (10, 11)) if self.io.fighting else self.io.here
+        self.assertPaused(["F10"])
 
-    def testDeathAfterPress(self):
-        self.io.revive = lambda: "L" in self.io.keys
-        self.assertPaused(["F10", "L"])
+    def testDeathAfterClick(self):
+        self.io.revive = lambda: self.io.fighting
+        self.assertPaused(["F10"])
 
     def testContradictoryBattleAndMount(self):
-        self.io.mountState = lambda: "L" in self.io.keys
-        self.assertPaused(["L"])
+        self.io.mountState = lambda: self.io.fighting
+        self.assertPaused([])
 
-    def testBlockedOrConflictingStatusStopsBeforeKey(self):
+    def testBlockedOrConflictingStatusStopsBeforeClick(self):
         self.io.mounted = False
         for state in ("受限", "冲突"):
             self.io.battleState = lambda: state
             self.assertPaused([])
+            self.assertEqual(self.io.clicks, [])
 
 
 class RecoveryTest(unittest.TestCase):
@@ -475,7 +785,7 @@ class RecoveryTest(unittest.TestCase):
         self.task.goToMap.assert_called_once_with("大理")
         self.task.navigate.assert_called_once()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "L"])
+        self.assertEqual(self.io.keys, ["F10"])
 
     def testArrivalDuringCooldownSkipsRoute(self):
         def arrive():
@@ -493,7 +803,7 @@ class RecoveryTest(unittest.TestCase):
         self.task.cycle()
         self.task.navigate.assert_called_once()
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "L"])
+        self.assertEqual(self.io.keys, ["F10"])
 
     def testDisabledRevivePausesWithoutRetry(self):
         def die():
@@ -518,7 +828,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(sum("7 秒后重新定位" in line for line in self.io.logs), 25)
         self.assertFalse(self.task.inTrip)
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "L"])
+        self.assertEqual(self.io.keys, ["F10"])
 
     def testSingleIntervalForRecoveryAndMonitoring(self):
         self.role["interval"] = 13
@@ -568,7 +878,7 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(self.task.goToMap.call_count, 9)
         self.assertEqual(sum("7 秒后" in line for line in self.io.logs), 8)
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.keys, ["F10", "L"])
+        self.assertEqual(self.io.keys, ["F10"])
 
     def testUnsafeInputCannotBeRetried(self):
         self.task.navigate = Mock(side_effect=Uncertain("窗口位置变化"))
@@ -595,7 +905,7 @@ class TravelTest(unittest.TestCase):
         self.io.position = lambda: ("雪原", (int(self.io.now), 17)) if self.io.now < 20 else self.end
         self.task.verifyArrival()
         self.task.finish()
-        self.assertEqual(self.io.keys, ["L"])
+        self.assertEqual(self.io.keys, [])
         self.assertTrue(any("落马" in line for line in self.io.logs))
         self.assertTrue(any("位置有变化" in line for line in self.io.logs))
         self.assertTrue(any("连续两帧确认到达" in line for line in self.io.logs))
@@ -612,7 +922,7 @@ class TravelTest(unittest.TestCase):
         self.assertEqual(self.io.keys, [self.key])
         self.assertTrue(self.io.mounted)
         self.task.finish()
-        self.assertEqual(self.io.keys, [self.key, self.key, "L"])
+        self.assertEqual(self.io.keys, [self.key, self.key])
         self.assertFalse(self.io.mounted)
 
     def testWorldRecovery(self):
@@ -725,7 +1035,7 @@ class TravelTest(unittest.TestCase):
         self.task.navigate = Mock(side_effect=navigate)
         self.task.cycle()
         self.assertEqual(self.task.goToMap.call_count, 2)
-        self.assertEqual(self.io.keys, [self.key, "L"])
+        self.assertEqual(self.io.keys, [self.key])
 
     def testWaitForManualReviveBeforeStarting(self):
         self.io.progress = Mock()

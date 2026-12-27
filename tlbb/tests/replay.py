@@ -19,11 +19,21 @@ def recognize(path, mountOnly=False):
     view = ReturnVision(image)
     mount = {True: "骑乘", False: "步行", None: "未确认"}[view.mountState()]
     result = dict(坐骑=mount, 坐骑依据=view.mountReason, 尺寸=list(image.shape[1::-1]))
+    if bar := view.statusBar():
+        result["状态图标数"] = len(bar.tiles)
     if mountOnly:
         return result
     result.update(自动战斗=view.battleState(), 战斗依据=view.battleReason)
+    if view.battleTab:
+        result["战斗选项卡"] = vars(view.battleTab)
+    elif view.battleButton:
+        result["战斗开关"] = vars(view.battleButton)
+    elif not view.skillVisible and (icon := view.skillIcon()):
+        result["技能图标"] = vars(icon)
     _, pos = view.position()
     result.update(地图=view.mapName, 坐标=pos)
+    if menu := view.systemOptions():
+        result["系统选项"] = vars(menu)
     panel = view.panel()
     if panel:
         result["坐标栏"] = {k: vars(v) for k, v in vars(panel).items()}

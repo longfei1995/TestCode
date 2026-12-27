@@ -147,6 +147,38 @@ class VisionTest(unittest.TestCase):
                 view.single = Mock(side_effect=readings)
                 self.assertEqual(view.header(Box(870, 0, 410, 148))[2], expected)
 
+    def testRecoverSingleDetectedCoordinate(self):
+        area = Box(870, 0, 410, 148)
+        title = ("汗血岭", Box(1004, 38, 115, 27))
+        left, right = Box(1039, 74, 28, 20), Box(1087, 74, 28, 20)
+        self.image[76:92, 1042:1064] = self.image[76:92, 1090:1112] = (90, 210, 240)
+        view = ReturnVision(self.image)
+        for detected, readings, expected in (
+            (("53", right), ["82", "53", "82"], (82, 53)),
+            (("46", left), ["46", "58", "58"], (46, 58)),
+            (("53", right), ["82", "53", "32"], None),
+            (("53", right), ["82", "58"], None),
+            (("53", left), ["82", "53"], None),
+            (("53", right), ["8?"], None),
+        ):
+            with self.subTest(detected=detected, readings=readings):
+                view.words = Mock(return_value=[title, detected])
+                view.single = Mock(side_effect=readings)
+                result = view.header(area)
+                self.assertEqual(result[2], expected)
+                self.assertEqual(result[3], Box(1039, 74, 76, 20) if expected else None)
+
+        # 第三组金色数字、只剩一栏或只有寻路面板读数时，不得补出坐标。
+        view.words = Mock(return_value=[title, ("53", right)])
+        view.single = Mock(side_effect=AssertionError("分栏不唯一"))
+        self.image[76:92, 990:1012] = (90, 210, 240)
+        self.assertIsNone(view.header(area)[2])
+        self.image[76:92, :1087] = 0
+        self.assertIsNone(view.header(area)[2])
+        self.image[600:616, 1042:1064] = self.image[600:616, 1090:1112] = (90, 210, 240)
+        view.words = Mock(return_value=[title, ("53", Box(1087, 598, 28, 20))])
+        self.assertIsNone(view.header(area)[2])
+
     def testSnowHeaderButtonsAndJoinedDigits(self):
         view = ReturnVision(self.image)
         area = Box(870, 0, 410, 148)
@@ -163,12 +195,48 @@ class VisionTest(unittest.TestCase):
         self.image[:] = 0
         self.assertIsNone(view.splitDigits("223244", digits))
 
+    def testSystemOptionsRequiresCenteredMenuAndButtons(self):
+        self.image[:] = 150
+        view = ReturnVision(self.image)
+        title = ("系统选项", Box(600, 215, 80, 14))
+        upper = ("显示设置", Box(610, 271, 60, 14))
+        lower = ("返回游戏", Box(610, 450, 60, 14))
+        view.words = Mock(return_value=[title, upper, lower])
+        self.assertIsNone(view.systemOptions())
+        view.words.assert_not_called()
+        self.image[235:472, 555:725] = 20
+        self.assertEqual(view.systemOptions(), Box(555, 208, 170, 264))
+        for words in ([title], [upper, lower], [title, upper, ("退出游戏", Box(510, 450, 60, 14))],
+                      [title, upper, lower, ("确定", Box(610, 350, 30, 14))]):
+            view.words.return_value = words
+            with self.assertRaisesRegex(Uncertain, "系统选项"):
+                view.systemOptions()
+        view.words.return_value = [("自动战斗设置", title[1]), ("开启自动战斗", lower[1])]
+        self.assertIsNone(view.systemOptions())
+
     def testKeyAccessDenied(self):
         io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
         io.check = Mock()
         io.keyboard.tapKey = Mock(side_effect=win32api.error(5, "PostMessage", "拒绝访问"))
         with self.assertRaisesRegex(Uncertain, "F10.*运行权限"):
             io.key("F10")
+
+    def testFreshButtonCheckDoesNotExtendFrameTimeout(self):
+        io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
+        bounds = Geometry(0, 0, 1280, 720, 96)
+        old = io.shot = Shot(self.image, bounds, "模拟", time.monotonic())
+        fresh = Shot(self.image.copy(), bounds, "模拟", time.monotonic())
+        io.camera.bounds = Mock(return_value=bounds)
+        io.camera.take = Mock(return_value=fresh)
+        box = Box(150, 100, 70, 21)
+        fresh.image[0, 0] = 255
+        self.assertTrue(io.unchanged(box))
+        fresh.image[101, 151] = 255
+        self.assertFalse(io.unchanged(box))
+        self.assertIs(io.shot, old)
+        old.stamp -= 40
+        with self.assertRaises(FrameExpired):
+            io.unchanged(box)
 
     def testOverlayAfterCursorMoveBlocksClick(self):
         io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
@@ -581,7 +649,7 @@ class RoleTest(unittest.TestCase):
                         dict(actions=dict(role["actions"], summon=None)),
                         dict(actions=dict(role["actions"], summon={"key": "F5"})),
                         dict(actions=dict(role["actions"], summon={"key": "F5", "enabled": 1})),
-                        dict(actions=dict(role["actions"], battle={"key": "F13"}))):
+                        dict(actions=dict(role["actions"], dismount={"key": "F13"}))):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 validateRole({**role, **invalid})
 
@@ -589,7 +657,6 @@ class RoleTest(unittest.TestCase):
         role = newRole()
         self.assertEqual(role["actions"], {
             "dismount": {"key": "F10"}, "summon": {"enabled": False, "key": "F5"},
-            "battle": {"key": "L"},
         })
         with tempfile.TemporaryDirectory() as folder:
             store = RoleStore(folder)
@@ -615,6 +682,10 @@ class RoleTest(unittest.TestCase):
 
 class Replay:
     """预录步骤代替游戏。只在模拟点击正确目标后切换到下一帧。"""
+    missingMountName = False
+    mountRow = None
+    mountProfile = None
+
     def __init__(self, scene, origin="大理"):
         self.scene = scene
         self.origin = origin
@@ -652,11 +723,18 @@ class Replay:
     def locate(self, name, *args):
         return self.box if self.steps[self.index] == name else None
 
+    def systemOptions(self):
+        return None
+
     def mountState(self):
         return self.mounted
 
     def battleState(self):
-        return "已开启" if self.actions and self.actions[-1] in ("F3", "L") else "未确认"
+        self.battleButton = self.box
+        return "已开启" if self.actions and self.actions[-1] == "点击开启" else "已关闭"
+
+    def unchanged(self, box):
+        return box == self.box
 
     def revive(self):
         return None
@@ -702,6 +780,11 @@ class Replay:
             self.mounted = not self.mounted
 
     def click(self, point, double=False):
+        if self.index == 8:
+            if not self.foreground or double or point != self.box.point():
+                raise AssertionError("开战应在前台单击已识别按钮")
+            self.actions.append("点击开启")
+            return
         if self.index == 1 and not double:
             raise AssertionError("孟婆应双击")
         if self.index == 7 and point != self.form.move.point():
@@ -761,7 +844,7 @@ class MengpoTest(unittest.TestCase):
         self.assertEqual((self.io.npcClicks, self.io.panelClicks), (2, 2))
         self.assertGreaterEqual(self.io.now, 12)
         self.assertTrue(self.task.completed)
-        self.assertEqual(self.io.actions, ["F10", "M", "F10", "L"])
+        self.assertEqual(self.io.actions, ["F10", "M", "F10", "点击开启"])
 
     def testReplanAfterLocalRetries(self):
         self.io.misses = 3
@@ -828,7 +911,7 @@ class FlowTest(unittest.TestCase):
         task = ReturnTask(newRole(), io)
         task.routeOnce(recovering=True)
         self.assertTrue(task.completed)
-        self.assertEqual(io.actions, ["L"])
+        self.assertEqual(io.actions, ["点击开启"])
 
     def testExpiredMapFrameIsRecheckedBeforeSending(self):
         for opened, expired, count in ((False, False, 1), (True, False, 0), (False, True, 0)):
@@ -842,6 +925,7 @@ class FlowTest(unittest.TestCase):
                     return Shot(np.zeros((720, 1280, 3), np.uint8), bounds, "模拟", time.monotonic()-age)
                 io.camera.take.side_effect = [shot(31), shot(31 if expired else 0)]
                 first, second = Mock(), Mock()
+                first.systemOptions.return_value = second.systemOptions.return_value = None
                 first.worldTarget.return_value = None
                 second.worldTarget.return_value = opened
                 task = ReturnTask(newRole(), io)
@@ -883,7 +967,7 @@ class FlowTest(unittest.TestCase):
                 io = Replay("雪原", origin)
                 io.index = 3
                 ReturnTask(role, io).cycle()
-                self.assertEqual(io.actions, ["F10", "M", "F10", "L"])
+                self.assertEqual(io.actions, ["F10", "M", "F10", "点击开启"])
                 self.assertEqual(io.coords, [107, 109])
                 self.assertEqual(io.index, 8)
 
@@ -895,27 +979,27 @@ class FlowTest(unittest.TestCase):
         task = ReturnTask(role, io)
         task.cycle()
         self.assertEqual(io.coords, [107, 109])
-        self.assertEqual(io.actions, ["L"])
+        self.assertEqual(io.actions, ["点击开启"])
         io.index = 6  # 到点后在本图走动，不重复寻路
         task.cycle()
         self.assertEqual(io.index, 6)
-        self.assertEqual(io.actions, ["L"])
+        self.assertEqual(io.actions, ["点击开启"])
         io.index = 3  # 离开目标地图，重新回点
         io.coords.clear()
         task.cycle()
-        self.assertEqual(io.actions, ["L", "F10", "M", "F10", "L"])
+        self.assertEqual(io.actions, ["点击开启", "F10", "M", "F10", "点击开启"])
         self.assertEqual(io.index, 8)
 
     def testStartAtDestination(self):
         role = newRole()
-        role["actions"]["battle"]["key"] = "F3"
+        role["actions"]["battle"] = {"key": "F3"}  # 旧配置不能触发按键
         io = Replay("雪原")
         io.index = 8
         task = ReturnTask(role, io)
         task.cycle()
         task.cycle()
         self.assertEqual(io.coords, [])
-        self.assertEqual(io.actions, ["F3"])
+        self.assertEqual(io.actions, ["点击开启"])
 
     def testSingleMisreadAfterArrival(self):
         io = Replay("雪原")
@@ -925,7 +1009,7 @@ class FlowTest(unittest.TestCase):
         io.position = Mock(side_effect=[("苏州", (10, 20)), ("雪原", (15, 28))])
         task.cycle()
         self.assertTrue(task.completed)
-        self.assertEqual(io.actions, ["L"])
+        self.assertEqual(io.actions, ["点击开启"])
 
     def testUnknownOriginBlocksInput(self):
         io = Replay("雪原")
@@ -963,13 +1047,12 @@ class FlowTest(unittest.TestCase):
         for scene in ("雪原", "苗人洞"):
             role = newRole()
             role["scene"] = scene
-            role["actions"]["battle"]["key"] = "F3"
             io = Replay(scene)
             task = ReturnTask(role, io)
             task.cycle()
             task.cycle()
             self.assertEqual(io.coords, [107, 109])
-            self.assertEqual(io.actions, ["F10", "M", "F10", "F3"])
+            self.assertEqual(io.actions, ["F10", "M", "F10", "点击开启"])
             self.assertTrue(task.completed)
 
     def testMissingEvidence(self):

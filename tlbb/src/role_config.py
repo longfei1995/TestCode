@@ -8,7 +8,7 @@ import yaml
 from auto_key import validateAutoKey
 from game_param import getWebConfigDir, kMaps
 
-kActions = ("dismount", "summon", "battle")
+kActions = ("dismount", "summon")
 kKeys = [f"F{i}" for i in range(1, 13)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 kDefaultAutoKey = dict(sequence="", intervalMs=300)
 kDefaultFrameTimeout = 30
@@ -22,7 +22,6 @@ def newRole(name="角色 1"):
         "actions": {
             "dismount": {"key": "F10"},
             "summon": {"enabled": False, "key": "F5"},
-            "battle": {"key": "L"},
         },
     }
 
@@ -60,7 +59,7 @@ def validateRole(data):
         item = actions.get(action)
         if not isinstance(item, dict) or item.get("key") not in kKeys:
             raise ValueError("请检查到点按键，仅支持 F1–F12、字母或数字")
-        # 旧档案中的下马和开战开关不再生效，保留用户键位。
+        # 仅保留上下马和召宠键位，忽略旧档案中的开战键。
         role["actions"][action] = dict(key=item["key"])
         if action == "summon":
             if type(item.get("enabled")) is not bool:

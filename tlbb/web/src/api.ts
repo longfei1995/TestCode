@@ -1,7 +1,6 @@
 interface ArrivalActions {
   dismount: {key: string}
   summon: {key: string, enabled: boolean}
-  battle: {key: string}
 }
 export type Action = keyof ArrivalActions
 export type TaskKind = 'return' | 'keys' | 'click'

@@ -140,6 +140,19 @@ class GameIO:
                 raise Uncertain(f"系统拒绝发送按键 {key}，请检查游戏和助手的运行权限是否一致") from exc
             raise Uncertain("无法发送按键 " + key) from exc
 
+    def unchanged(self, box):
+        """耗时识别后再采一帧比对静态控件，不能用新截图延长原输入画面的时限。"""
+        self.check()
+        fresh = self.camera.take()
+        self.check()
+        if fresh is None or fresh.bounds != self.shot.bounds:
+            raise Uncertain("点击前无法复核同一窗口画面，已暂停")
+        if not (0 <= box.x < box.x+box.w <= fresh.bounds.width
+                and 0 <= box.y < box.y+box.h <= fresh.bounds.height):
+            raise Uncertain("复核目标不在游戏客户区内")
+        region = (slice(box.y, box.y+box.h), slice(box.x, box.x+box.w))
+        return (fresh.image[region] == self.shot.image[region]).all()
+
     def click(self, point, double=False):
         if not self.foreground:
             raise Uncertain("鼠标点击仅支持前台，请先激活游戏并重新采集画面")

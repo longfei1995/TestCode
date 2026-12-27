@@ -7,7 +7,7 @@ import type {Role, Action, Bridge, GameWindow, Preview, States, Status, ClickCon
 const tabs:Record<TaskKind,string> = {return:'自动回点',click:'鼠标连点',keys:'自动按键'}
 const tab = ref<TaskKind>('return')
 const clickDraft = ref<ClickConfig>(), applied = ref<ClickConfig>(), hotkeyError = ref('')
-const actionNames: Record<Action,string> = {dismount:'到点下马',summon:'召唤宠物',battle:'开启战斗'}
+const actionNames: Record<Action,string> = {dismount:'到点下马',summon:'召唤宠物'}
 const labels: Record<Status,string> = {running:'运行中',idle:'未运行',stopping:'停止中',paused:'需检查'}
 const phaseLabels: Record<ReturnPhase,string> = {returning:'回点执行中',monitoring:'持续监测中',
   reviving:'正在起身',waitingRevive:'等待手动起身',retrying:'等待重试'}
@@ -306,7 +306,7 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
               <option v-for="k in keys" :key="k">{{k}}</option>
             </select>
           </div>
-          <small class="block mt-3">上下马共用一个键。到点后自动判断是否需要下马，连续确认自动战斗已开启才算回点完成。</small>
+          <small class="block mt-3">上下马共用一个键。骑乘不明时会试按一次，根据状态图标的增减确认，必要时切回。到点后在「战斗」页只点击「开启自动战斗」。</small>
         </section>
       </fieldset>
       <div class="toolbar flex gap-2 items-center">
