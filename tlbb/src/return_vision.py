@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 kLabels = {
-    "地府": ("地府",), "雪原": ("银皑雪原", "雪原"), "苗人洞": ("苗人洞",),
+    "地府": ("地府",), "雪原": ("银皑雪原", "银雪原", "雪原"), "苗人洞": ("苗人洞",),
     "大理": ("大理", "大理城"), "孟婆": ("孟婆",), "出窍": ("出窍",),
     "确定": ("确定", "确认"), "世界地图": ("世界地图", "世界地图界面"),
 }
@@ -27,7 +27,7 @@ kBattleOff = re.compile(
     r"(?:您|你)?已(?:经)?(?:关闭|结束|停止|退出)了?自动战斗(?:状态|模式)?)")
 
 # 状态栏图标去边后分成 4×4 格，每格只记录平均 RGB 的高四位。
-# 顺序为黑马、鹿、仙鹤。仅作正向证据，未收录的坐骑不能据此判为步行。
+# 顺序为黑马、鹿、仙鹤、火焰马。仅作正向证据，未收录的坐骑不能据此判为步行。
 kMountColors = np.array([
     [0x145, 0x257, 0x233, 0x234, 0x269, 0x556, 0x323, 0x212,
      0x568, 0x545, 0x423, 0x323, 0x223, 0x368, 0x38b, 0x234],
@@ -35,6 +35,8 @@ kMountColors = np.array([
      0x432, 0xb85, 0x864, 0x332, 0x643, 0x752, 0x962, 0xb83],
     [0x000, 0x000, 0x222, 0xeee, 0x000, 0x521, 0x333, 0x232,
      0x000, 0x421, 0x000, 0x000, 0x542, 0x000, 0x000, 0x000],
+    [0xda4, 0x752, 0x321, 0x753, 0xb63, 0x943, 0x532, 0x211,
+     0xa63, 0x932, 0x621, 0x111, 0xb31, 0xc62, 0xa41, 0x511],
 ])
 kMountBgr = (((kMountColors[:, :, None] >> [0, 4, 8]) & 15) * 16 + 8).astype(np.float32)
 
@@ -89,6 +91,10 @@ def normalize(text):
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
 
 
+def resemblesSnow(text):
+    return len(text) == 4 and sum(a == b for a, b in zip(text, "银皑雪原")) >= 3
+
+
 def parseCoords(text):
     text = unicodedata.normalize("NFKC", text).strip()
     m = re.fullmatch(r"(?:坐标:?\s*)?[\[(]?\s*(\d{1,3})(?:\s*[,、:_.]\s*|\s+)(\d{1,3})\s*[\])]?", text)
@@ -127,6 +133,9 @@ class ReturnVision:
         self.mapName = None
         self.mountReason = ""
         self.battleReason = ""
+        self.blockReason = ""
+        self.worldVisible = False
+        self.snowCandidates = set()
         self.expanded = set()
 
     def clip(self, box):
@@ -157,6 +166,12 @@ class ReturnVision:
         box = self.area(region)
         if box.w < 4 or box.h < 4:
             return []
+        # 大窗口里，出窍、切图弹窗和世界地图的搜索区高度重叠。
+        # 同帧只扫描一次大图，按文字中心取回各自区域，局部放大识别仍走原路径。
+        if (zoom is None and self.w > 1920 and
+                box in (self.area(kDialog), self.area(kWideDialog))):
+            return [(t, b) for t, b in self.words(kWorld)
+                    if box.x <= b.point()[0] < box.x+box.w and box.y <= b.point()[1] < box.y+box.h]
         zoom = zoom or (2 if box.w < 900 else 1)
         key = (box, zoom)
         if key not in self.cache:
@@ -166,6 +181,11 @@ class ReturnVision:
             result = []
             for points, text, score in self.ocr(crop):
                 if float(score) < 0.78:
+                    # 仅保留世界地图上待核对的书法地名，不能用于切图弹窗或小地图。
+                    if (float(score) >= 0.70 and box == self.area(kWorld) and
+                            resemblesSnow(normalize(text))):
+                        a, b, w, h = cv2.boundingRect(np.asarray(points, np.float32) / zoom)
+                        self.snowCandidates.add(Box(box.x+a, box.y+b, w, h))
                     continue
                 a, b, w, h = cv2.boundingRect(np.asarray(points, np.float32) / zoom)
                 result.append((unicodedata.normalize("NFKC", text).strip(),
@@ -210,15 +230,53 @@ class ReturnVision:
             values.append(int(value))
         return tuple(values)
 
+    def splitDigits(self, raw, box):
+        """小地图两栏被连读时，按金色数字之间的空白分栏，复读结果须与原串逐位一致。"""
+        if box.w < 2.5*box.h or self.clip(box) != box:
+            return None
+        gold = cv2.inRange(self.crop(box), (0, 155, 200), (190, 255, 255))
+        columns = np.flatnonzero(gold.any(axis=0))
+        if len(columns) < 4:
+            return None
+        gaps = np.flatnonzero(np.diff(columns) >= 0.8*box.h)
+        if len(gaps) != 1:
+            return None
+        pad = round(box.h/6)
+        values = []
+        for group in np.split(columns, [gaps[0]+1]):
+            x = box.x+int(group[0])-pad
+            width = int(group[-1]-group[0])+1+2*pad
+            value = self.single(Box(x, box.y, width, box.h))
+            if not re.fullmatch(r"\d{1,3}", value):
+                return None
+            values.append(value)
+        if "".join(values) == raw:
+            return int(values[0]), int(values[1])
+        return None
+
     def header(self, box):
         words = self.words(box, 4 if box.w <= 220 else 3)
         names, pairs, numbers = [], [], []
         for raw, b in words:
             match = re.fullmatch(r"([\u3400-\u9fff·]{2,12})(.*)", raw)
             if match and not raw.startswith("坐标") and (not match[2] or parseCoords(match[2])):
-                names.append((match[1], b))
+                name, title = match[1], b
+                # 右侧问号和折叠按钮可能粘入标题，如“银皓雪原音”。只复读四字区域。
+                if (len(name) in (4, 5) and name not in kRoutes and
+                        (resemblesSnow(name[:4]) or name.startswith("银雪原"))):
+                    width = min(b.w, round(b.h*5.1))
+                    candidate = Box(b.x, b.y, width, b.h)
+                    verified = self.single(candidate)
+                    if verified in kLabels["雪原"]:
+                        name, title = verified, candidate
+                names.append((name, title))
                 raw = match[2]
             pair = parseCoords(raw)
+            if not pair and re.fullmatch(r"\d{4,6}", raw):
+                pair = self.splitDigits(raw, b)
+            # 单个数字框内的像素间隙可能被读成标点（如 133 → 13:3）。
+            if pair and not match and b.w < 2.1*b.h and re.fullmatch(r"\d+[.:]\d+", raw):
+                continue
             if pair:
                 pairs.append((pair, b))
             elif re.fullmatch(r"\d{1,4}", raw):
@@ -362,7 +420,7 @@ class ReturnVision:
                     found.append(box)
                     break
                 # 头像可能漏读尾点，头顶描边可能将它读成冒号。两处都有点才接受。
-                if (text in (name+".", name+":") and
+                if (text in (name+".", name+":", name+"。") and
                         hasNameDot(purple[y:y+h, x:x+w], scale)):
                     gold = cv2.inRange(cv2.cvtColor(self.crop(portrait), cv2.COLOR_BGR2HSV),
                                        (13, 60, 185), (40, 255, 255))
@@ -400,26 +458,45 @@ class ReturnVision:
             violet[~keep[labels]] = 0
             purple = cv2.subtract(purple, violet)
             found.extend(self.matchNames(violet, area, scale, portrait, name))
-        found.extend(self.matchNames(purple, area, scale, portrait, name))
+        outlines = self.matchNames(purple, area, scale, portrait, name)
+        # 大字号的字心与描边有时都能读出全名。仅合并一对近乎重合的框，
+        # 保留不受描边和特效影响的字心高度。不同位置的同名目标仍拒绝操作。
+        if len(found) == len(outlines) == 1:
+            a, b = found[0], outlines[0]
+            if (abs(a.y-b.y) <= scale and abs(a.x-b.x) <= 2*scale and
+                    a.h <= b.h <= a.h*1.25 and a.w <= b.w <= a.w*1.2):
+                # 描边可能包含末尾的小点，按完整名称计算水平中心。
+                found[0] = Box(b.x, a.y, b.w, a.h)
+                outlines.clear()
+        found.extend(outlines)
         if len(found) != 1:
             self.mountReason = "未匹配到本人头顶名称" if not found else "出现多个同名目标"
             return None
         box = found[0]
         self.hits["人物名"] = box
         lift = cy-box.y-box.h/2
+        centered = paired and abs(box.point()[0]-cx) <= 6*scale
         icon = self.mountIcon(scale)
         if icon:
             self.hits["坐骑状态"] = icon
-            if lift/scale >= 75 and lift/box.h >= 5.4:
+            # 大字号远景下骑乘名牌仍可能落在常规步行区间。须同时确认图标、双条和本人中轴。
+            # 转身时名牌随坐骑横移，仍须位于 matchNames 限定的中轴附近。
+            distant = scale >= 1.5 and paired and lift/scale >= 46 and lift/box.h >= 3.1
+            if distant or (lift/scale >= 75 and lift/box.h >= 5.4):
                 self.mountReason = "状态图标与本人名称高度一致"
                 return True
             self.mountReason = "状态图标与人物高度不一致"
             return None
         # 较高的步行名字只在红蓝条相互印证、名字紧靠中轴且字高吻合时接受。
-        centered = paired and abs(box.point()[0]-cx) <= 6*scale
         maxLift, maxRatio = (70, 4.6) if centered else (56, 4.2)
         # 大字号描边和尾点可使步行名字框高达 15 个界面单位。
         minRatio = 2.1 if centered and scale >= 1.5 and box.h <= 15*scale else 2.4
+        # 下马后人物朝向可能使名牌稍偏离中轴。仅在低位、双条匹配且白色描边清晰时接受。
+        if (paired and scale >= 1.5 and abs(box.point()[0]-cx) <= 10*scale and
+                32 <= lift/scale <= 36 and box.h <= 15*scale and 2.1 <= lift/box.h < 2.4):
+            outline = cv2.inRange(self.crop(box), (205, 205, 205), (255, 255, 255))
+            if np.mean(outline > 0) >= 0.1:
+                minRatio = 2.1
         if 32 <= lift/scale <= maxLift and minRatio <= lift/box.h <= maxRatio:
             self.mountReason = "本人名称处于步行高度"
             return False
@@ -469,11 +546,14 @@ class ReturnVision:
 
     def travelBlocked(self):
         """在切换骑乘、恢复寻路前检查过场、战斗控制和遮挡操作的弹窗。"""
+        self.blockReason = ""
         hints = ("正在传送", "切换场景", "加载中", "眩晕", "定身", "封穴", "麻痹",
                  "僵直", "恐惧", "昏睡", "不能移动", "无法移动", "战斗中", "无法骑乘")
         for raw, _ in self.words(kDialog):
             text = normalize(raw)
-            if any(hint in text for hint in hints) or text in ("确定", "确认", "取消"):
+            hint = next((hint for hint in hints if hint in text), None)
+            if hint or text in ("确定", "确认", "取消"):
+                self.blockReason = f"画面出现“{hint or text}”"
                 return True
         return False
 
@@ -669,6 +749,16 @@ class ReturnVision:
             hints = [b for t, b in words if any(
                 re.search(r"(?:前往|传送至|传送到|进入|去往|移动到|到达|前去)[：:【「“(\[]*" + label, t)
                 for label in kLabels[scene])]
+            # 跨场景警告只问是否开启寻路。目的地须由同一帧的场景图标题和专用控件确认。
+            prompts = [b for t, b in words if re.fullmatch(r"[你您]确认要开启跨场景自动寻路吗\??", t)]
+            if not hints and prompts and self.sceneLayout(scene):
+                prompt = unique(prompts, "跨场景寻路提示")
+                cancel = unique([b for t, b in words if t == "取消"], "取消")
+                button = unique([b for t, b in words if t in kLabels["确定"]], "确定")
+                if (button and cancel and 0 < cancel.x-button.x < 3*button.w and
+                        abs(cancel.y-button.y) < button.h/2 and
+                        0 < button.y-prompt.y < 6*prompt.h):
+                    hints = [prompt]
             if not hints:
                 continue
             button = unique([b for t, b in words if t in kLabels["确定"]], "确定")
@@ -685,14 +775,106 @@ class ReturnVision:
                     return button
         return None
 
+    def sceneLayout(self, scene):
+        """场景图可能被跨图弹窗遮住，标题、缩放说明和底部操作提示须同时可见。"""
+        if scene != "雪原":
+            return None
+        words = [(normalize(t), b) for t, b in self.words(kWorld)]
+        footer = unique([b for t, b in words if "左键点击地图" in t and "跨场景寻路" in t], "跨场景寻路")
+        if not footer:
+            return None
+        title = unique([b for t, b in words if t in kLabels[scene] and
+                        abs(b.point()[0]-footer.point()[0]) < footer.w*0.1 and
+                        footer.y-b.y > self.h*0.4], "雪原场景图标题")
+        if not title or not any("缩放地图" in t and b.x > title.x+title.w and
+                                0 < b.y-title.y < title.h*4 for t, b in words):
+            return None
+        return title, footer
+
+    def sceneTarget(self, scene):
+        """只发起跨图，到图后再填目标坐标。"""
+        layout = self.sceneLayout(scene)
+        if not layout:
+            return None
+        title, footer = layout
+        x, y = title.point()[0], (title.point()[1]+footer.point()[1])//2
+        r = max(4, title.h//2)
+        center = Box(x-r, y-r, 2*r, 2*r)
+        tile = self.crop(center)
+        # 雪原空地为蓝色。中心被弹窗、文字或建筑覆盖时不下令。
+        blue, green, red = cv2.mean(tile)[:3]
+        if not (blue > green+20 and green > red+30 and tile.std(axis=(0, 1)).max() < 24):
+            return None
+        self.hits["场景图标题"] = title
+        self.hits["跨场景寻路"] = center
+        return center
+
+    def snowIcon(self, label):
+        """雪原的可点击雪山在地名下方。依地名宽度搜索浅色轮廓，不直接偏移点击。"""
+        x, y = label.point()
+        w = label.w
+        area = self.clip(Box(x-w, label.y+label.h, 2*w, round(w*0.6)))
+        if not area.w or not area.h:
+            return None
+        snow = cv2.inRange(self.crop(area), (130, 130, 130), (255, 255, 255))
+        size = 2*round(w/56)+1
+        snow = cv2.morphologyEx(snow, cv2.MORPH_CLOSE, np.ones((size, size), np.uint8))
+        icons = []
+        for contour in cv2.findContours(snow, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            a, b, width, height = cv2.boundingRect(contour)
+            icon = Box(area.x+a, area.y+b, width, height)
+            cx, cy = icon.point()
+            if (0.75*w < width < 1.5*w and 0.24*w < height < 0.55*w and
+                    abs(cx-x) < 0.2*w and 0.2*w < cy-y < 0.65*w and
+                    cv2.contourArea(contour) > 0.35*width*height):
+                icons.append(icon)
+        return unique(icons, "雪原图标")
+
     def worldTarget(self, scene):
-        for wide, region in enumerate(((0.1, 0.1, 0.9, 0.9), kWorld)):
-            area = self.search("世界地图", region, bool(wide))
-            words = {normalize(t) for t, _ in self.words(area)}
-            if words.intersection(kLabels["世界地图"]) or len(
-                words.intersection({"大理", "苏州", "洛阳", "束河古镇", "楼兰", "洱海", "无量山"})
-            ) >= 2:
-                hit = self.locate(scene, region, wide=bool(wide))
-                if hit:
-                    return hit
-        return None
+        # 雪原可能贴近上沿，直接搜索完整地图并在整个范围内检查唯一性。
+        area = self.search("世界地图", kWorld)
+        words = [(normalize(t), b) for t, b in self.words(area)]
+        names = {t for t, _ in words}
+        cities = {"大理", "苏州", "洛阳", "束河古镇", "楼兰", "洱海", "无量山"}
+        self.worldVisible = bool(names.intersection(kLabels["世界地图"])) or len(names & cities) >= 2
+        if not self.worldVisible:
+            return None
+        targets = []
+        for text, box in words:
+            if scene == "雪原" and text not in kLabels[scene] and resemblesSnow(text):
+                self.snowCandidates.add(box)
+                continue
+            if text not in kLabels[scene]:
+                continue
+            # 书法字“皑”可能漏读。只在世界地图内交叉核对辽西和雪狼湖的相对位置。
+            if text == "银雪原":
+                x, y = box.point()
+                nearby = {t for t, b in words if y < b.point()[1] < y+2*box.w
+                          and x-box.w < b.point()[0] < x+3*box.w}
+                if not {"辽西", "雪狼湖"} <= nearby:
+                    continue
+            targets.append(box)
+        if scene == "雪原":
+            # “皑”误读时，按地名宽度核对三处相邻地名，不能仅凭后缀或固定位置点击。
+            for box in self.snowCandidates:
+                x, y = box.point()
+                def neighbor(name, left, top, right, bottom):
+                    return any(t == name and left < (b.point()[0]-x)/box.w < right
+                               and top < (b.point()[1]-y)/box.w < bottom for t, b in words)
+
+                normal = (neighbor("先王坟", 0.4, 0.5, 1.3, 1.4) and
+                          neighbor("雪狼湖", 1.4, 0.3, 2.6, 1.1) and
+                          neighbor("黄龙府", 1.5, 1.2, 2.8, 2.1))
+                # 鼠标悬停后怪物说明遮住右侧地名，改核对下方两地和紧邻雪山的提示。
+                hovered = (neighbor("辽西", -0.5, 0.8, 0.5, 1.6) and
+                           neighbor("水晶湖", -0.4, 1.4, 0.7, 2.2) and
+                           any("雪原狼" in t and 0.5*box.w < b.x-x < 1.5*box.w and
+                               1.2*box.w < b.y-y < 2.4*box.w for t, b in words))
+                if normal or hovered:
+                    targets.append(box)
+        hit = unique(targets, scene)
+        if hit and scene == "雪原":
+            hit = self.snowIcon(hit) or hit
+        if hit:
+            self.hits[scene] = hit
+        return hit

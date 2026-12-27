@@ -18,6 +18,7 @@ export interface Role {
   x: number
   y: number
   interval: number
+  frameTimeout: number
   revive: boolean
   autoKey: {sequence: string, intervalMs: number}
   actions: ArrivalActions

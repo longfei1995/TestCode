@@ -73,6 +73,32 @@ class MountVisionTest(unittest.TestCase):
             with self.subTest(scale=scale):
                 self.assertIsNotNone(ReturnVision(image).mountIcon(scale))
 
+    def testDistantMountWithLargeText(self):
+        for lift, shift, paired, expected in (
+            (104, 8, True, True), (66, -8, True, None),
+            (94, -36, True, True), (104, 8, False, None),
+        ):
+            with self.subTest(lift=lift, shift=shift, paired=paired):
+                sample = self.sample(42)
+                self.addIcon(sample, index=3)
+                view = ReturnVision(cv2.resize(sample.image, None, fx=2, fy=2))
+                view.mountScale = lambda: (2, paired)
+                view.single = lambda _: "小明"
+                box = Box(1280+shift-69, 720-lift-15, 138, 30)
+                view.matchNames = Mock(side_effect=[[box], []])
+                self.assertIs(view.mountState(), expected)
+
+    def testWalkingAfterTurnNeedsOutline(self):
+        for shift, outline, expected in ((-19, True, False), (-19, False, None), (-24, True, None)):
+            view = ReturnVision(np.zeros((1826, 2558, 3), np.uint8))
+            view.mountScale = lambda: (2, True)
+            view.single = lambda _: "小明"
+            box = Box(1279+shift-69, 832, 138, 30)
+            if outline:
+                view.crop(box)[:, ::6] = 255
+            view.matchNames = Mock(side_effect=[[box], []])
+            self.assertIs(view.mountState(), expected)
+
     def testClassicBarsAndCenteredName(self):
         view = self.sample(64)
         view.image[33:37] = 0
@@ -115,6 +141,8 @@ class MountVisionTest(unittest.TestCase):
             return ReturnVision(image, ocr)
 
         self.assertIs(sample().mountState(), False)
+        self.assertIs(sample(name="小明。").mountState(), False)
+        self.assertIsNone(sample(name="小明。", portraitDot=False).mountState())
         self.assertIsNone(sample(portraitDot=False).mountState())
         self.assertIsNone(sample(overheadDot=False).mountState())
         self.assertIsNone(sample(name="小月：").mountState())
@@ -125,6 +153,16 @@ class MountVisionTest(unittest.TestCase):
         for text in ("正在传送", "眩晕", "战斗中", "定身", "取消"):
             view.words = Mock(return_value=[(text, Box(5, 5, 15, 15))])
             self.assertTrue(view.travelBlocked())
+            self.assertIn(text, view.blockReason)
+
+    def testNameAndOutlineMustOverlap(self):
+        for offset, expected in ((0, False), (50, None)):
+            view = ReturnVision(np.zeros((1828, 2560, 3), np.uint8))
+            view.mountScale = lambda: (2, True)
+            view.single = lambda _: "小明"
+            view.matchNames = Mock(side_effect=[[Box(1205, 832, 119, 28)],
+                                                [Box(1203, 832+offset, 138, 34)]])
+            self.assertIs(view.mountState(), expected)
 
 
 class TravelIO:
@@ -263,6 +301,13 @@ class BattleTest(unittest.TestCase):
         self.role["actions"]["summon"]["enabled"] = True
         self.io.mountState = lambda: "F5" in self.io.keys
         self.assertPaused(["F5"])
+
+    def testPetHidesNameAfterConfirmedDismount(self):
+        self.role["actions"]["summon"]["enabled"] = True
+        self.io.mountState = lambda: None if "F5" in self.io.keys else self.io.mounted
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "F5", "L"])
 
     def testAlreadyOnDoesNotToggle(self):
         self.io.mounted = False
@@ -502,6 +547,8 @@ class TravelTest(unittest.TestCase):
         self.task.finish()
         self.assertEqual(self.io.keys, ["L"])
         self.assertTrue(any("落马" in line for line in self.io.logs))
+        self.assertTrue(any("位置有变化" in line for line in self.io.logs))
+        self.assertTrue(any("连续两帧确认到达" in line for line in self.io.logs))
 
     def testLocalRemountAndResume(self):
         self.io.mounted = False
@@ -531,13 +578,19 @@ class TravelTest(unittest.TestCase):
         with self.assertRaisesRegex(Uncertain, "无法确认实际坐标"):
             self.task.verifyArrival()
         self.task.resumeTravel.assert_not_called()
+        self.assertIn("坐标未识别，无法判断是否移动", self.io.logs[0])
+        self.assertFalse(any("读数相同" in line for line in self.io.logs))
+        self.assertLess(len(self.io.logs), 16)
 
     def testControlAndTransferDelay(self):
         self.io.position = lambda: self.end if self.io.now > 26 else self.io.here
         self.io.blocked = True
+        self.io.blockReason = "画面出现“定身”"
         self.task.resumeTravel = Mock()
         self.task.verifyArrival()
         self.task.resumeTravel.assert_not_called()
+        self.assertTrue(any("定身" in line and "暂不重发" in line for line in self.io.logs))
+        self.assertTrue(any("(14, 25)" in line and "停留 12 秒" in line for line in self.io.logs))
 
     def testProgressBeforeRetry(self):
         self.io.position = Mock(side_effect=[self.io.here, self.end])

@@ -14,7 +14,7 @@ import win32api
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from game_io import GameIO, Stopped
+from game_io import FrameExpired, GameIO, Stopped
 from return_task import ReturnTask, RouteFailure
 from return_vision import Box, ReturnVision, Uncertain, kDialog, Panel, parseCoords
 from role_config import RoleStore, newRole, validateRole
@@ -120,6 +120,22 @@ class VisionTest(unittest.TestCase):
                 view.single = Mock(side_effect=readings)
                 self.assertEqual(view.header(Box(870, 0, 410, 148))[2], expected)
 
+    def testSnowHeaderButtonsAndJoinedDigits(self):
+        view = ReturnVision(self.image)
+        area = Box(870, 0, 410, 148)
+        title = Box(983, 36, 222, 31)
+        digits = Box(1028, 72, 100, 24)
+        view.words = Mock(return_value=[("银皓雪原音", title), ("223244", digits)])
+        self.image[76:92, 1030:1064] = self.image[76:92, 1090:1124] = (90, 210, 240)
+        view.single = Mock(side_effect=["银雪原", "223", "244"])
+        self.assertEqual(view.header(area)[:3], ("银雪原", Box(983, 36, 158, 31), (223, 244)))
+        view.single = Mock(side_effect=["其他地图", "223", "245"])
+        self.assertEqual(view.header(area)[:3], ("银皓雪原音", title, None))
+        view.words.return_value = [("辽西", title), ("13:3", Box(1088, 74, 38, 20))]
+        self.assertIsNone(view.header(area)[2])
+        self.image[:] = 0
+        self.assertIsNone(view.splitDigits("223244", digits))
+
     def testKeyAccessDenied(self):
         io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
         io.check = Mock()
@@ -193,6 +209,9 @@ class VisionTest(unittest.TestCase):
                                         ("确定", Box(610, 360, 40, 20))])
         self.assertIsNone(view.confirm("雪原"))
         self.assertIsNotNone(view.confirm("苗人洞"))
+        view.words.return_value[0] = ("你确定要前往银雪原吗？", Box(600, 300, 110, 25))
+        self.assertIsNotNone(view.confirm("雪原"))
+        self.assertIsNone(view.confirm("苗人洞"))
         view.words.return_value[0] = ("是否离开雪原？", Box(600, 300, 110, 25))
         self.assertIsNone(view.confirm("雪原"))
         self.assertNotIn("确定", view.hits)
@@ -210,7 +229,7 @@ class VisionTest(unittest.TestCase):
         self.assertTrue(view.travelBlocked())
 
     def testOcrPosition(self):
-        for title in ("银皑雪原", "苗人洞"):
+        for title in ("银皑雪原", "银雪原", "苗人洞"):
             found = [([[1, 1], [20, 10]], title + "(107,109)", 0.97)]
             expected = "雪原" if title.endswith("雪原") else title
             self.assertEqual(ReturnVision(self.image, lambda _: found).position(), (expected, (107, 109)))
@@ -227,14 +246,127 @@ class VisionTest(unittest.TestCase):
         with self.assertRaises(Stopped):
             io.check()
 
+    def testFrameTimeoutIsPerRoleAndCheckedBeforeInput(self):
+        bounds = Geometry(0, 0, 1280, 720, 96)
+        for limit, age in ((30, 9), (30, 30), (30, 31), (5, 6), (60, 45)):
+            with self.subTest(limit=limit, age=age):
+                io = GameIO(1, 2, threading.Event(), Mock(), threading.RLock())
+                ReturnTask(dict(newRole(), frameTimeout=limit), io)
+                io.camera = Mock()
+                io.camera.bounds.return_value = bounds
+                io.keyboard = Mock()
+                io.shot = Shot(self.image, bounds, "模拟", 100)
+                with patch("game_io.time.monotonic", return_value=100+age):
+                    if age > limit:
+                        with self.assertRaisesRegex(FrameExpired, f"时限 {limit} 秒"):
+                            io.key("M")
+                        io.keyboard.tapKey.assert_not_called()
+                        with patch("game_io.win32api.PostMessage"), self.assertRaises(FrameExpired):
+                            io.click((40, 60))
+                    else:
+                        self.assertEqual(io.key("M"), age)
+                        io.keyboard.tapKey.assert_called_once()
+
     def testMapContext(self):
         words = [([[20, 5], [80, 25]], "雪原", 0.99)]
         self.assertIsNone(ReturnVision(self.image, lambda _: words).worldTarget("雪原"))
         words.append(([[50, 2], [90, 22]], "世界地图", 0.99))
         self.assertIsNotNone(ReturnVision(self.image, lambda _: words).worldTarget("雪原"))
 
+    def testLargeMapSharesOneScanWithDialogs(self):
+        image = np.zeros((1828, 2560, 3), np.uint8)
+        def item(text, x, y):
+            return ([[x, y], [x+110, y+35]], text, 0.99)
+
+        cities = [item("洛阳", 1050, 760), item("大理", 720, 1310)]
+        snow = item("银雪原", 1150, 16)
+        nearby = [item("辽西", 1170, 155), item("雪狼湖", 1360, 95)]
+        ocr = Mock(return_value=cities + [snow] + nearby)
+        view = ReturnVision(image, ocr)
+        self.assertIsNone(view.revive())
+        self.assertIsNone(view.confirm("雪原"))
+        self.assertEqual(view.worldTarget("雪原").point(), (1308, 107))
+        ocr.assert_called_once()
+        ocr.return_value = cities + [snow] + nearby[:1]
+        self.assertIsNone(ReturnVision(image, ocr).worldTarget("雪原"))
+        ocr.return_value = cities + [snow] + nearby + [item("雪原", 1050, 620)]
+        with self.assertRaisesRegex(Uncertain, "多个"):
+            ReturnVision(image, ocr).worldTarget("雪原")
+
+    def testSnowNeedsContextForOneWrongCharacter(self):
+        def item(text, x, y, score=0.99):
+            return ([[x-50, y-15], [x+49, y+14]], text, score)
+
+        anchors = [item("大理", 800, 850), item("洛阳", 900, 710),
+                   item("雪狼湖", 1090, 170), item("黄龙府", 1100, 250),
+                   item("先王坟", 980, 190)]
+        image = np.zeros((1200, 1920, 3), np.uint8)
+        image[173:211, 927:1037] = 200
+        for text in ("银蛇雪原", "银皑雪园", "根皑雪原", "银皑雷原"):
+            for score in (0.735, 0.98):
+                words = anchors + [item(text, 900, 100, score)]
+                view = ReturnVision(image, lambda _: words)
+                self.assertEqual(view.worldTarget("雪原").point(), (982, 192))
+                self.assertEqual(view.worldTarget("雪原").point(), (982, 192))
+                self.assertIsNone(view.confirm("雪原"))
+        for words in (anchors[:-1] + [item("银蛇雪原", 900, 100)],
+                      anchors + [item("银蛇雪原", 900, 100, 0.60)],
+                      anchors + [item("银蛇雪原", 450, 100)],
+                      anchors + [item("根蛇雪原", 900, 100)]):
+            self.assertIsNone(ReturnVision(image, lambda _: words).worldTarget("雪原"))
+        words = anchors + [item("银蛇雪原", 900, 100), item("雪原", 400, 380)]
+        with self.assertRaisesRegex(Uncertain, "多个"):
+            ReturnVision(image, lambda _: words).worldTarget("雪原")
+
+    def testSceneMapAndTravelWarning(self):
+        image = np.zeros((1080, 1920, 3), np.uint8)
+        title = ("银雪原", Box(810, 65, 100, 20))
+        footer = ("左键点击地图即可自动跨场景寻路", Box(690, 970, 340, 20))
+        zoom = ("点击按钮缩放地图", Box(1340, 100, 170, 20))
+        prompt = ("你确认要开启跨场景自动寻路吗？", Box(780, 555, 320, 20))
+        ok = ("确定", Box(1000, 630, 44, 20))
+        cancel = ("取消", Box(1060, 630, 44, 20))
+        view = ReturnVision(image)
+        view.words = Mock(return_value=[title, footer, zoom])
+        self.assertIsNone(view.sceneTarget("雪原"))
+        image[500:550, 825:900] = (200, 140, 50)
+        self.assertEqual(view.sceneTarget("雪原").point(), (860, 527))
+        self.assertIsNone(view.sceneTarget("苗人洞"))
+        words = [title, footer, zoom, prompt, ok, cancel]
+        view.words.return_value = words
+        self.assertEqual(view.confirm("雪原"), ok[1])
+        self.assertIsNone(view.confirm("苗人洞"))
+        for missing in words:
+            view.words.return_value = [word for word in words if word != missing]
+            self.assertIsNone(view.confirm("雪原"))
+        view.words.return_value = words + [ok]
+        with self.assertRaisesRegex(Uncertain, "多个"):
+            view.confirm("雪原")
+
+    def testLargeDialogKeepsClientCoordinatesAndBounds(self):
+        words = [([[1100, 710], [1200, 735]], "角色死亡", 0.99),
+                 ([[1110, 800], [1170, 826]], "出窍", 0.99),
+                 ([[10, 10], [70, 36]], "出窍", 0.99)]
+        view = ReturnVision(np.zeros((1828, 2560, 3), np.uint8), lambda _: words)
+        self.assertEqual(view.revive(), Box(1212, 873, 61, 27))
+
 
 class RoleTest(unittest.TestCase):
+    def testFrameTimeoutDefaultsAndPersistence(self):
+        role = newRole()
+        self.assertEqual(role.pop("frameTimeout"), 30)
+        self.assertEqual(validateRole(role)["frameTimeout"], 30)
+        for invalid in (0, 61, 3.5, True, None, "30"):
+            with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, "识别时限"):
+                validateRole(dict(role, frameTimeout=invalid))
+        with tempfile.TemporaryDirectory() as folder:
+            store = RoleStore(folder)
+            store.save(dict(role, frameTimeout=1))
+            other = store.save(dict(newRole("乙"), frameTimeout=60))
+            saved = RoleStore(folder).roles
+            self.assertEqual(saved[role["id"]]["frameTimeout"], 1)
+            self.assertEqual(saved[other["id"]]["frameTimeout"], 60)
+
     def testIntervalReplacesOldRecoverySettings(self):
         role = newRole()
         self.assertNotIn("recoveryLimit", role)
@@ -347,6 +479,9 @@ class Replay:
 
     def worldTarget(self, scene):
         return self.locate(scene)
+
+    def sceneTarget(self, scene):
+        return self.locate("场景图")
 
     def panel(self):
         return self.form if self.index in (1, 2, 7) else None
@@ -489,6 +624,62 @@ class MengpoTest(unittest.TestCase):
 
 
 class FlowTest(unittest.TestCase):
+    def testResumeOpenWorldWithoutHeader(self):
+        io = Replay("雪原", "洛阳")
+        io.index = 4
+        position = io.position
+        io.position = lambda: (None, None) if io.index in (4, 5) else position()
+        task = ReturnTask(newRole(), io)
+        task.routeOnce(recovering=True)
+        self.assertTrue(task.completed)
+        self.assertEqual(io.actions, ["L"])
+
+    def testExpiredMapFrameIsRecheckedBeforeSending(self):
+        for opened, expired, count in ((False, False, 1), (True, False, 0), (False, True, 0)):
+            with self.subTest(opened=opened, expired=expired):
+                io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
+                io.camera = Mock()
+                io.keyboard = Mock()
+                bounds = Geometry(0, 0, 1280, 720, 96)
+                io.camera.bounds.return_value = bounds
+                def shot(age):
+                    return Shot(np.zeros((720, 1280, 3), np.uint8), bounds, "模拟", time.monotonic()-age)
+                io.camera.take.side_effect = [shot(31), shot(31 if expired else 0)]
+                first, second = Mock(), Mock()
+                first.worldTarget.return_value = None
+                second.worldTarget.return_value = opened
+                task = ReturnTask(newRole(), io)
+                task.until = Mock(return_value=True)
+                with patch("game_io.ReturnVision", side_effect=[first, second]):
+                    def openMap():
+                        task.transition("打开世界地图", lambda v: True, lambda v: v.worldTarget("雪原"), key="M")
+                    if expired:
+                        with self.assertRaises(FrameExpired):
+                            openMap()
+                    else:
+                        openMap()
+                self.assertEqual(io.camera.take.call_count, 2)
+                self.assertEqual(io.keyboard.tapKey.call_count, count)
+                self.assertEqual(sum("已发送 M" in c.args[0] for c in io.report.call_args_list), count)
+
+    def testMapMissingTargetDoesNotToggle(self):
+        io = Replay("雪原", "洛阳")
+        io.index = 3
+        io.worldVisible = True
+        with self.assertRaisesRegex(RouteFailure, "未定位到雪原"):
+            ReturnTask(newRole(), io).worldRoute("洛阳")
+        self.assertEqual(io.actions, [])
+
+    def testUnconfirmedMapKeyIsNotSentTwice(self):
+        io = Replay("雪原", "洛阳")
+        io.index = 3
+        io.worldTarget = Mock(return_value=None)
+        task = ReturnTask(newRole(), io)
+        task.until = Mock(return_value=None)
+        with self.assertRaisesRegex(RouteFailure, "前台复核仍未识别到世界地图"):
+            task.worldRoute("洛阳")
+        self.assertEqual(io.actions, ["M"])
+
     def testStartFromOtherMaps(self):
         for origin in ("苏州", "洛阳", "大理", "光明殿", "大理寺", "地府入口", "苗人洞"):
             with self.subTest(origin=origin):

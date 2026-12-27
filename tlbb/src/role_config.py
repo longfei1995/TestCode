@@ -12,12 +12,13 @@ kActions = ("dismount", "summon", "battle")
 kKeys = [f"F{i}" for i in range(1, 13)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 kMaps = ("雪原", "苗人洞")
 kDefaultAutoKey = dict(sequence="", intervalMs=300)
+kDefaultFrameTimeout = 30
 
 
 def newRole(name="角色 1"):
     return {
         "id": uuid.uuid4().hex, "name": name, "scene": "雪原",
-        "x": 107, "y": 109, "interval": 20, "revive": False,
+        "x": 107, "y": 109, "interval": 20, "frameTimeout": kDefaultFrameTimeout, "revive": False,
         "autoKey": kDefaultAutoKey.copy(),
         "actions": {
             "dismount": {"key": "F10"},
@@ -47,6 +48,10 @@ def validateRole(data):
             name = "检查间隔" if key == "interval" else key
             raise ValueError(f"{name} 必须是 {low} 到 {high} 之间的整数")
         role[key] = value
+    timeout = data.get("frameTimeout", kDefaultFrameTimeout)
+    if type(timeout) is not int or not 1 <= timeout <= 60:
+        raise ValueError("识别时限必须是 1 到 60 之间的整数（秒）")
+    role["frameTimeout"] = timeout
     role["autoKey"] = validateAutoKey(data.get("autoKey", kDefaultAutoKey))
     role["actions"] = {}
     actions = data.get("actions")

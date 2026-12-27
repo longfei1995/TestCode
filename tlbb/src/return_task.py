@@ -1,10 +1,19 @@
 """雪原、苗人洞共用回点步骤。任务只使用本角色的配置和绑定窗口。"""
 import time
 
+from game_io import FrameExpired
 from return_vision import Uncertain
 
 kStallSeconds = 12
 kRecoveryLimit = 2
+
+
+def positionText(scene, xy):
+    return f"{scene or '地图未识别'} {xy if xy is not None else '坐标未识别'}"
+
+
+def blockReason(view):
+    return getattr(view, "blockReason", "") or "检测到控制、传送或弹窗"
 
 
 class RestartRoute(Exception):
@@ -19,6 +28,7 @@ class ReturnTask:
     def __init__(self, role, io):
         self.role = role
         self.io = io
+        self.io.frameTimeout = role["frameTimeout"]
         self.scene = role["scene"]
         self.target = (role["x"], role["y"])
         self.inTrip = False
@@ -64,12 +74,16 @@ class ReturnTask:
         io.report(title)
         sent = False
         missed = False
+        refreshed = False
         while True:
             with io.exclusive():
                 view = self.see(front=io.foreground or sent, beforeInput=True)
                 if done(view):
+                    if key:
+                        io.report(f"已识别世界地图和{self.scene}，无需发送 {key}")
                     return True
                 if guard and not guard(view):
+                    io.report(f"{title}前状态已变化，取消本次操作")
                     return False
                 target = locate(view)
                 if not target:
@@ -79,9 +93,21 @@ class ReturnTask:
                         continue
                     raise RouteFailure(f"{title}：未找到目标")
                 if key:
-                    io.key(key)
+                    try:
+                        age = io.key(key)
+                    except FrameExpired as exc:
+                        # 仅按键前被拦截时补采一次。已发出的地图开关键绝不补发。
+                        if refreshed:
+                            raise
+                        refreshed = True
+                        io.report(f"{exc}。未发送 {key}，重新采集并核对地图")
+                        continue
+                    timing = f" · 从截图到发键 {age:.1f} 秒" if age is not None else ""
+                    io.report(f"已发送 {key}{timing}，等待识别世界地图和{self.scene}")
                 else:
                     io.click(target.point())
+                    mode = "前台" if io.foreground else "后台"
+                    io.report(f"{title} · 已{mode}点击客户区 {target.point()}，等待游戏响应")
                 performedInFront = io.foreground or sent
                 sent = True
             if self.until(done, timeout):
@@ -89,10 +115,15 @@ class ReturnTask:
             if key or performedInFront:
                 # 地图键可能是开关，不能因画面延迟而把刚打开的地图关掉。
                 with io.exclusive():
-                    if done(self.see(front=True)):
+                    view = self.see(front=True)
+                    if done(view):
                         return True
+                    if key:
+                        if getattr(view, "worldVisible", False):
+                            raise RouteFailure(f"世界地图已打开，未定位到{self.scene}，未点击目的地")
+                        raise RouteFailure(f"已发送 {key}，前台复核仍未识别到世界地图，请检查游戏键位和窗口焦点")
                 break
-        raise RouteFailure(f"{title}：未能确认操作结果")
+        raise RouteFailure(f"{title}已点击，前台复核仍未能确认操作结果")
 
     def openPanel(self, scene, guard=None):
         def entry(view):
@@ -144,7 +175,8 @@ class ReturnTask:
             self.leaveHell()
             origin = "大理"
             self.leftHell = True
-        self.changeMount(True, origin)
+        if origin and not self.changeMount(True, origin):
+            self.io.report("未确认骑乘，继续尝试跨图寻路")
         self.worldRoute(origin)
         self.io.report("等待进入" + self.scene)
         self.watchTravel(world=True)
@@ -154,13 +186,29 @@ class ReturnTask:
         scene = self.scene
 
         def canOpen(view):
+            if not origin:
+                raise RouteFailure("世界地图状态已变化，取消本次操作")
+            if getattr(view, "worldVisible", False):
+                raise RouteFailure(f"世界地图已打开，未定位到{scene}，不重复按 M")
             here, xy = view.position()
-            return here == origin and (stoppedAt is None or xy == stoppedAt)
+            if here != origin or (stoppedAt is not None and xy != stoppedAt):
+                io.report(f"开图前位置与预期不符，读到{positionText(here, xy)}，未发送 M")
+                return False
+            return True
 
-        self.transition("打开世界地图", canOpen,
-                        lambda v: v.worldTarget(scene), key="M")
-        self.transition("选择" + scene, lambda v: v.worldTarget(scene),
-                        lambda v: v.confirm(scene) or v.position()[0] == scene)
+        self.transition("打开世界地图 · 核对起点和当前画面", canOpen,
+                        lambda v: v.worldTarget(scene) or v.sceneTarget(scene) or v.confirm(scene), key="M")
+        io.report(f"已定位到{scene}，核对场景图或切图弹窗")
+        def ready(view):
+            return view.confirm(scene) or view.position()[0] == scene
+
+        if not self.transition("选择" + scene, lambda v: v.worldTarget(scene),
+                               lambda v: ready(v) or v.sceneTarget(scene),
+                               guard=lambda v: not v.travelBlocked()):
+            raise RouteFailure("世界地图有阻挡，取消选择目的地")
+        if not self.transition("点击场景图跨图寻路", lambda v: v.sceneTarget(scene), ready,
+                               guard=lambda v: not v.travelBlocked()):
+            raise RouteFailure("场景图有阻挡，取消跨图寻路")
         io.report("确认前往" + scene)
         with io.exclusive():
             view = self.see(front=io.foreground, beforeInput=True)
@@ -168,8 +216,9 @@ class ReturnTask:
                 return
             confirm = view.confirm(scene)
             if not confirm:
-                raise RouteFailure("无法确认切换场景的弹窗")
+                raise RouteFailure(f"未识别到前往{scene}的唯一确认按钮，未发送跨图指令")
             io.click(confirm.point())
+            io.report(f"已点击前往{scene}的确认按钮，等待弹窗关闭")
         io.wait(1)
         with io.exclusive():
             view = self.see()
@@ -179,13 +228,15 @@ class ReturnTask:
                 button = view.confirm(scene)
                 if button and view.position()[0] != scene:
                     io.click(button.point())
+                    io.report("弹窗仍在，已切到前台再次点击确认")
         io.wait(1)
         with io.exclusive():
             view = self.see(front=io.foreground, beforeInput=True)
             if view.confirm(scene):
                 raise RouteFailure("切图弹窗仍未关闭")
-            if view.position()[0] != scene and view.worldTarget(scene):
+            if view.position()[0] != scene and (view.worldTarget(scene) or view.sceneTarget(scene)):
                 io.key("ESC")
+                io.report("跨图确认弹窗已关闭，已发送 ESC 收起世界地图")
 
     def navigate(self):
         self.sendDestination()
@@ -213,6 +264,8 @@ class ReturnTask:
                     raise RouteFailure("未找到完整坐标栏")
                 if view.verifyFields(panel, self.target):
                     break
+                if attempt:
+                    io.report("首次输入后坐标未通过核对，切到前台重新填写")
                 for field, number in zip((panel.xField, panel.yField), self.target):
                     io.number(field.point(), number)
                 io.wait(0.25)
@@ -224,8 +277,11 @@ class ReturnTask:
             else:
                 raise RouteFailure("无法核对寻路面板或输入坐标，取消移动")
             if stoppedAt is not None and not canResume(view):
+                io.report("输入后位置或状态已变化，取消点击移动")
                 return False
             io.click(panel.move.point())
+            mode = "前台" if io.foreground else "后台"
+            io.report(f"已核对目标 {self.target}，已{mode}点击“移动” {panel.move.point()}，等待坐标变化")
             return True
 
     def changeMount(self, wanted, scene, xy=None):
@@ -270,10 +326,10 @@ class ReturnTask:
                     io.report("已在坐骑上" if wanted else "已是步行状态，无需下马")
                     return True
                 if view.travelBlocked():
-                    io.report(f"检测到控制、战斗或弹窗，暂不{action}")
+                    io.report(f"{blockReason(view)}，暂不{action}")
                     return False
-                io.report(f"{action} · {key} · 第 {attempt+1} 次")
                 io.key(key)
+                io.report(f"{action} · 已发送 {key} · 第 {attempt+1} 次，等待连续两帧确认")
             # 读条时其余角色仍能操作。状态不明时不能靠重复切换试探。
             previous = None
             checks = 8 if wanted else 4
@@ -293,6 +349,9 @@ class ReturnTask:
                     return True
                 previous = current
             self.riding = None
+            status = ("骑乘" if previous else "步行") if previous is not None else (
+                getattr(check, "mountReason", "") or "坐骑状态未确认")
+            io.report(f"{action}后未连续确认，最后一帧为{status}")
             if previous is None or previous == wanted:
                 break
         io.report(f"无法确认{action}成功")
@@ -302,24 +361,37 @@ class ReturnTask:
         """仅恢复当前任务，过图、移动中或目标不明确时不重发。"""
         scene, xy = position
         view = self.see()
-        if view.position() != position or view.travelBlocked():
+        if not self.stillStopped(view, position):
             return False
         if view.mountState() is False:
             self.changeMount(True, scene, xy)
         # 上马读条或等待输入锁期间，可能已解除控制并自行继续寻路。
         view = self.see()
-        if view.position() != position or view.travelBlocked():
+        if not self.stillStopped(view, position):
             return False
         if world:
             self.worldRoute(scene, xy)
             return True
         return self.sendDestination(xy)
 
+    def stillStopped(self, view, position):
+        current = view.position()
+        if current != position:
+            self.io.report(f"复核读到{positionText(*current)}，无法确认仍在原地，暂不重发")
+            return False
+        if view.travelBlocked():
+            self.io.report(f"{blockReason(view)}，暂不重发寻路")
+            return False
+        return True
+
     def watchTravel(self, world=False, mengpo=False):
         """孟婆、跨地图和局部寻路共用监测。单次重寻路不重置总超时。"""
         io = self.io
-        deadline = time.monotonic() + (300 if world else 100)
+        started = time.monotonic()
+        deadline = started + (300 if world else 100)
         last = None
+        lastReport = None
+        moving = False
         previousMount = None
         since = 0
         samples = arrivals = retries = 0
@@ -329,7 +401,9 @@ class ReturnTask:
             position = view.position()
             scene, xy = position
             now = time.monotonic()
+            location = positionText(scene, xy)
             if now >= deadline:
+                io.report(f"已等待 {now-started:.0f} 秒，最后读到{location}")
                 if mengpo:
                     raise RouteFailure("寻找孟婆超时，未确认前往大理的选项")
                 raise RouteFailure("等待进入目标地图超时" if world else "无法确认实际坐标，已取消全部到点动作")
@@ -339,10 +413,12 @@ class ReturnTask:
                 if scene and scene != "地府":
                     raise RouteFailure("寻找孟婆时已离开地府")
             if world and scene == self.scene:
+                io.report(f"已进入{location}，核对目标坐标 {self.target}")
                 return
             arrived = not mengpo and position == (self.scene, self.target)
             arrivals = arrivals+1 if arrived else 0
             if arrivals >= 2:
+                io.report(f"连续两帧确认到达{location}")
                 return
 
             mount = None if mengpo else view.mountState()
@@ -354,22 +430,44 @@ class ReturnTask:
                 self.riding = mount
             previousMount = mount
 
-            if arrived or not scene or xy is None or (not world and not mengpo and scene != self.scene):
+            if arrived:
+                io.report(f"已读到目标坐标 {xy}，等待下一帧确认")
                 last = None
                 continue
+            if not scene or xy is None or (not world and not mengpo and scene != self.scene):
+                if last is not None or lastReport is None or now-lastReport >= 10:
+                    reason = "无法判断是否移动" if not scene or xy is None else f"与目标地图{self.scene}不符"
+                    io.report(f"读到{location}，{reason}，继续采集")
+                    lastReport = now
+                last = None
+                moving = False
+                continue
             if last != position:
+                if last is None:
+                    io.report(f"当前{location}，开始观察坐标变化")
+                    lastReport = now
+                elif not moving or scene != last[0] or now-lastReport >= 10:
+                    io.report(f"位置有变化 · {positionText(*last)} → {location}")
+                    lastReport = now
+                    moving = True
                 last, since, samples = position, now, 1
                 continue
             samples += 1
             if samples < 4 or now-since < kStallSeconds:
+                if now-since >= 4 and lastReport <= since:
+                    io.report(f"{location} 已有 {now-since:.0f} 秒未变，继续复核")
+                    lastReport = now
+                    moving = False
                 continue
             last = None
+            moving = False
+            io.report(f"{location} 连续 {samples} 次读数相同，已停留 {now-since:.0f} 秒")
             if view.travelBlocked():
-                io.report("检测到控制、传送或弹窗，等待恢复")
+                io.report(f"{blockReason(view)}，等待恢复，暂不重发寻路")
                 continue
             if retries >= kRecoveryLimit:
                 raise RouteFailure("寻找孟婆多次停滞" if mengpo else "多次重新寻路后仍停滞，请检查路线、战斗或遮挡")
-            io.report(f"{scene} {xy} 持续停滞，复核后尝试恢复寻路")
+            io.report(f"未发现明确阻挡，复核后尝试重新寻路（第 {retries+1}/{kRecoveryLimit} 次）")
             self.travelDeadline = deadline
             try:
                 resumed = self.seekMengpo(xy) if mengpo else self.resumeTravel(world, position)
@@ -446,8 +544,9 @@ class ReturnTask:
                 view = self.see(front=io.foreground, beforeInput=True)
                 if view.position() != (self.scene, self.target):
                     raise Uncertain("开战前无法确认目标位置，已暂停")
-                if view.mountState() is not False:
-                    raise Uncertain("开战前无法确认步行，已暂停")
+                # 本轮已确认下马。召宠可能遮住人物名，只有明确重新骑乘才中止。
+                if view.mountState() is True:
+                    raise Uncertain("开战前检测到重新骑乘，已暂停")
                 state = self.battleStatus(view)
                 if state == "已开启":
                     io.report("检测到自动战斗已开启，复核中")
@@ -539,7 +638,7 @@ class ReturnTask:
             io.report("地图未确认，扩大搜索后重新取帧")
             view = self.see()
             scene, xy = view.position()
-            if not scene:
+            if not scene and not view.worldTarget(self.scene):
                 raise RouteFailure("右上角地图名无法确认，请检查窗口遮挡或界面缩放")
         if self.completed:
             if scene == self.scene:
@@ -554,13 +653,16 @@ class ReturnTask:
         self.completed = False
         self.leftHell = scene != "地府"
         self.inTrip = True
-        if recovering:
+        if recovering and scene:
             view = self.recheckRoute(scene, xy)
             scene, xy = view.position()
             if not scene:
                 raise RouteFailure("恢复移动后无法确认地图")
             self.leftHell = scene != "地府"
-        io.report(f"从{view.mapName or scene}回点至{self.scene} {self.target}")
+        if scene:
+            io.report(f"从{positionText(view.mapName or scene, xy)}回点至{self.scene} {self.target}")
+        else:
+            io.report(f"世界地图已展开，复核后继续前往{self.scene} {self.target}")
         if scene != self.scene:
             self.restoringBattle = False
             self.goToMap(scene)
@@ -601,6 +703,7 @@ class ReturnTask:
             recovering = True
 
     def run(self):
+        self.io.report(f"识别时限 {self.io.frameTimeout} 秒 · 检查间隔 {self.role['interval']} 秒")
         while True:
             self.io.wait()
             self.cycle()

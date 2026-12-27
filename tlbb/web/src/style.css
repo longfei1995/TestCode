@@ -62,9 +62,11 @@ input[type=checkbox]:checked {background:var(--jade)}
 input[type=checkbox]:checked:before {transform:translateX(14px)}
 .toolbar {padding:15px 0}
 .toolbar span {overflow-wrap:anywhere}
-.logs {max-height:220px;overflow:auto;margin-bottom:15px}
-.logs h2 {margin-bottom:8px}
-.logs div {padding:5px 0;font-size:13px;overflow-wrap:anywhere}
+.logs {max-height:240px;overflow:auto;margin-bottom:15px;padding-top:0;background:white}
+.logs.expanded {max-height:65vh}
+.logs h2 {position:sticky;top:0;background:white;padding:12px 0 8px;margin:0 0 4px;border-bottom:1px solid var(--line)}
+.logs h2 button {height:30px;font-size:12px;font-weight:400}
+.logs div {display:grid;grid-template-columns:auto minmax(0,1fr);padding:5px 0;font-size:13px;overflow-wrap:anywhere;user-select:text}
 .logs time {font-variant-numeric:tabular-nums;color:var(--sub);padding-right:18px}
 .overlay {position:fixed;inset:0;display:grid;place-items:center;background:#0f26295e;z-index:3}
 .overlay section {background:white;max-width:92vw;padding:22px;border-radius:15px}

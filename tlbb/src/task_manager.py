@@ -59,7 +59,7 @@ class TaskManager:
             config = deepcopy(data)
             stop = threading.Event()
             delay = min(len(self.workers)*0.15, 1.5)
-            state = dict(status="running", step="启动中", logs=deque(maxlen=80), hwnd=hwnd,
+            state = dict(status="running", step="启动中", logs=deque(maxlen=160 if kind == "return" else 80), hwnd=hwnd,
                          hasFailure=False, kind=kind, count=0, currentKey="", cycles=0)
             self.failures.pop(roleId, None)
             self.states[roleId] = state

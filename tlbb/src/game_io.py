@@ -8,11 +8,16 @@ import win32gui
 
 from keyboard_simulator import KeyboardSimulator
 from return_vision import ReturnVision, Uncertain
+from role_config import kDefaultFrameTimeout
 from window_capture import WindowCapture, WindowChanged
 
 
 class Stopped(Exception):
     pass
+
+
+class FrameExpired(Uncertain):
+    """输入前的时效检查未通过，必须重新采集并重新判断。"""
 
 
 class GameIO:
@@ -26,6 +31,7 @@ class GameIO:
         self.shot = None
         self.view = None
         self.foreground = False
+        self.frameTimeout = kDefaultFrameTimeout
 
     def wait(self, seconds=0):
         if self.stop.wait(seconds):
@@ -89,16 +95,19 @@ class GameIO:
         if self.shot is None or self.camera.bounds() != self.shot.bounds:
             self.view = None
             raise Uncertain("窗口位置、尺寸或缩放发生变化，请重新定位")
-        if time.monotonic() - self.shot.stamp > 8:
-            self.view = None
-            raise Uncertain("识别画面已过期，请重试")
         if self.foreground and win32gui.GetForegroundWindow() != self.hwnd:
             raise Uncertain("操作中前台窗口发生变化")
+        age = time.monotonic() - self.shot.stamp
+        if age > self.frameTimeout:
+            self.view = None
+            raise FrameExpired(f"识别画面已过期（已用 {age:.1f} 秒，时限 {self.frameTimeout} 秒），已取消本次输入")
+        return age
 
     def key(self, key):
-        self.check()
+        age = self.check()
         try:
             self.keyboard.tapKey(key, self.hwnd, self.stop, 0.1)
+            return age
         except win32api.error as exc:
             if exc.winerror == 5:
                 raise Uncertain(f"系统拒绝发送按键 {key}，请检查游戏和助手的运行权限是否一致") from exc

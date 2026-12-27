@@ -58,7 +58,9 @@ def main():
                         window.evaluate_js(f"document.querySelector('[data-task={tab}]').click()")
                         if not window.evaluate_js(f"!!document.querySelector('{selector}')"):
                             return
-                    ready = True
+                    ready = window.evaluate_js(
+                        "document.querySelector('input[name=frameTimeout]')?.valueAsNumber >= 1 && "
+                        "document.querySelector('input[name=frameTimeout]').checkValidity()")
                     break
                 time.sleep(0.4)
         finally:

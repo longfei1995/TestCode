@@ -120,6 +120,7 @@ async function stop(id:string|null){
   }catch(e){fail(e)}
 }
 const failedPreview = ref(false)
+const expandedLogs = ref(false)
 async function inspect(failure=false){
   const id=selected.value, w=target.value
   if(!failure && !w) return notify('请先选择游戏窗口',true)
@@ -257,10 +258,11 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
             <label>目标地图<select v-model="role.scene"><option>雪原</option><option>苗人洞</option></select></label>
             <label>X 坐标<input type="number" v-model.number="role.x" min="0" max="999"/></label>
             <label>Y 坐标<input type="number" v-model.number="role.y" min="0" max="999"/></label>
+            <label>检查间隔（秒）<input type="number" v-model.number="role.interval" min="1" max="3600"/></label>
+            <label>识别时限（秒）<input name="frameTimeout" type="number" v-model.number="role.frameTimeout" min="1" max="60"/></label>
           </div>
-          <label class="line">检查间隔（秒）<input class="short" type="number" v-model.number="role.interval" min="1" max="3600"/></label>
           <label class="line">死亡后立即起身<input type="checkbox" role="switch" v-model="role.revive"/></label>
-          <small class="block mt-2">寻路失败后按检查间隔持续重试。到点后按同一间隔检查战斗状态。</small>
+          <small class="block mt-2">按检查间隔重试寻路或巡检战斗。识别时限可设 1–60 秒，画面超时后取消本次输入。</small>
         </section>
         <section>
           <h2><SlidersHorizontal/>到点动作</h2>
@@ -284,11 +286,12 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
         <button v-else class="primary" :disabled="busy||!target||(tab==='return' && clicking)" @click="run(start)"><Play/>{{tab==='keys'?'开始自动按键':'开始回点'}}</button>
       </div>
       </template>
-      <section class="logs">
+      <section class="logs" :class="{expanded:expandedLogs}">
         <h2><ScrollText/>运行日志
-          <button v-if="tab==='return' && state?.hasFailure" class="ml-auto stop" :disabled="previewing" @click="inspect(true)"><Image/>查看失败画面</button>
+          <button v-if="state?.logs.length" class="ml-auto" :aria-expanded="expandedLogs" @click="expandedLogs=!expandedLogs">{{expandedLogs?'收起日志':'展开日志'}}</button>
+          <button v-if="tab==='return' && state?.hasFailure" class="stop" :disabled="previewing" @click="inspect(true)"><Image/>查看失败画面</button>
         </h2>
-        <div v-for="(line,i) in [...(state?.logs || [])].reverse()" :key="i"><time>{{line.time}}</time>{{line.text}}</div>
+        <div v-for="(line,i) in [...(state?.logs || [])].reverse()" :key="i" :class="{error:i===0 && state?.status==='paused'}"><time>{{line.time}}</time><span>{{line.text}}</span></div>
         <small v-if="!state?.logs.length">启动后将在这里显示任务记录。</small>
       </section>
     </main>
