@@ -2,7 +2,7 @@
 
 ## 入口与运行环境
 
-豆子助手是面向《天龙八部》的 Windows 桌面工具。界面采用 Vue 3、TypeScript 和 pywebview，依赖 WebView2。查看 [使用及开发说明](tlbb/README_WEB.md) 了解启动、打包和验证步骤。文件树与历史文档不一致时，以现有入口和实际调用关系为准。
+豆子助手是面向《天龙八部》的 Windows 桌面工具。界面采用 Vue 3、TypeScript 和 pywebview，依赖 WebView2。查看 [使用及开发说明](README.md) 了解启动、打包和验证步骤。文件树与历史文档不一致时，以现有入口和实际调用关系为准。
 
 - `tlbb/src/start_web.py` 启动桌面程序，`desktop_api.py` 暴露本地接口。
 - `tlbb/web/src/App.vue` 管理界面，`api.ts` 描述接口数据。修改接口时同步检查两端。
@@ -25,5 +25,5 @@
 
 - 用户配置位于 `%LOCALAPPDATA%\DouziAssistant`。测试使用临时目录和模拟输入，不覆盖个人配置，不把角色信息或截图打入发布包。
 - 从仓库根目录使用 Python 3.12 虚拟环境。安装依赖用 `python -m pip install -r requirements.txt` 和 `pnpm --dir tlbb/web install --frozen-lockfile`。先构建前端，再运行 `python tlbb/src/start_web.py`。
-- 优先运行 `python -m compileall -q tlbb/src tlbb/tests`、`python -m unittest discover -s tlbb/tests` 和 `pnpm --dir tlbb/web run build`。图片回放用 `python tlbb/tests/replay.py <完整客户区截图>`。打包时在 tlbb 目录运行 `python -m PyInstaller --clean pkg_web.spec`。
+- 优先运行 `python -m compileall -q tlbb/src tlbb/tests`、`python -m unittest discover -s tlbb/tests` 和 `pnpm --dir tlbb/web run build`。图片回放用 `python tlbb/tests/replay.py <完整客户区截图>`。在根目录运行 `.\build.cmd --no-pause` 打包。
 - 真实键鼠、切换前台或长时间桌面自动化会干扰用户。未经明确授权不执行此类实机验证，也不触发关机或取消关机。交付时分清模拟测试、截图回放、桌面自检和真实游戏验证的范围。

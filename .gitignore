@@ -1,23 +1,17 @@
-# dir
-build/
-bin/
-cmake-build-debug/
-cmake-build-release/
-tmp/
-temp/
-.cache/
-.idea/
-debug/
-log/
-dist/
-__pycache__/
-pics/
+# 本地环境
+.vscode/
 .venv-web/
 .build-tools/
+__pycache__/
 node_modules/
+
+# 构建产物
+build/
+dist/
 *.tsbuildinfo
 tlbb/web/.vite/
 
-# file
-*.pdf
-*.csv
+# 本地测试和截图
+tmp/
+pics/
+*.log
