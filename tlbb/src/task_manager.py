@@ -61,6 +61,8 @@ class TaskManager:
             delay = min(len(self.workers)*0.15, 1.5)
             state = dict(status="running", step="启动中", logs=deque(maxlen=160 if kind == "return" else 80), hwnd=hwnd,
                          hasFailure=False, kind=kind, count=0, currentKey="", cycles=0)
+            if kind == "return":
+                state.update(phase="returning", interval=config["interval"], lastCheck=None, battleState=None)
             self.failures.pop(roleId, None)
             self.states[roleId] = state
 
@@ -84,6 +86,7 @@ class TaskManager:
                         runAutoKey(config, hwnd, pid, stop, progress)
                     else:
                         io = self.ioFactory(hwnd, pid, stop, report, self.inputLock)
+                        io.progress = progress
                         io.wait(delay)
                         self.taskFactory(config, io).run()
                 except Stopped:

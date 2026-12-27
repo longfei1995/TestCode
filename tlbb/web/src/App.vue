@@ -2,21 +2,28 @@
 import {computed, ref, onMounted, onUnmounted} from 'vue'
 import {MountainSnow, Plus, Square, Image, RefreshCw, Trash2, Save, Play, Waypoints, Monitor,
         ScrollText, X, SlidersHorizontal, Keyboard, MousePointerClick} from 'lucide-vue-next'
-import type {Role, Action, Bridge, GameWindow, Preview, States, Status, ClickConfig, TaskKind} from './api'
+import type {Role, Action, Bridge, GameWindow, Preview, States, Status, ClickConfig, TaskKind, ReturnPhase} from './api'
 
 const tabs:Record<TaskKind,string> = {return:'自动回点',click:'鼠标连点',keys:'自动按键'}
 const tab = ref<TaskKind>('return')
 const clickDraft = ref<ClickConfig>(), applied = ref<ClickConfig>(), hotkeyError = ref('')
 const actionNames: Record<Action,string> = {dismount:'到点下马',summon:'召唤宠物',battle:'开启战斗'}
 const labels: Record<Status,string> = {running:'运行中',idle:'未运行',stopping:'停止中',paused:'需检查'}
+const phaseLabels: Record<ReturnPhase,string> = {returning:'回点执行中',monitoring:'持续监测中',
+  reviving:'正在起身',waitingRevive:'等待手动起身',retrying:'等待重试'}
 const roles = ref<Role[]>([]), keys = ref<string[]>([]), windows = ref<GameWindow[]>([])
 const selected = ref(''), bindings = ref<Record<string,string>>({}), states = ref<States>({})
 const busy = ref(false), previewing = ref(false), message = ref('正在连接本地助手…')
+const statusUnavailable = ref(false)
 const error = ref(false), preview = ref<Preview>(), deleting = ref(false)
 const role = computed(() => roles.value.find(r=>r.id===selected.value))
 const state = computed(() => states.value[tab.value==='click' ? 'click' : selected.value])
 const status = (id:string):Status => states.value[id]?.status ?? 'idle'
 const active = (id:string) => ['running','stopping'].includes(status(id))
+const taskLabel = (task?: States[string]) =>
+  statusUnavailable.value ? '状态未同步' : !task ? labels.idle :
+    task.status==='running' && task.phase ? phaseLabels[task.phase] : labels[task.status]
+const returnState = computed(()=>state.value?.kind==='return' ? state.value : undefined)
 const running = computed(()=>roles.value.filter(r=>active(r.id)).length)
 const clicking = computed(()=>active('click'))
 const returning = computed(()=>roles.value.some(r=>active(r.id) && states.value[r.id].kind==='return'))
@@ -71,8 +78,11 @@ async function poll(){
   if(loading || !api) return
   const seq=revision
   loading=true
-  try{const data=await api.status();if(seq===revision) states.value=data}
-  catch(e){fail(e)}finally{loading=false}
+  try{
+    const data=await api.status()
+    if(seq===revision){states.value=data;statusUnavailable.value=false}
+  }
+  catch{if(seq===revision) statusUnavailable.value=true}finally{loading=false}
 }
 async function add(){
   const data=await api.create()
@@ -182,7 +192,7 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
         :disabled="busy" @click="choose(r.id)">
         <span class="flex items-center justify-between gap-2">
           <b class="truncate">{{r.name || '未命名'}}</b>
-          <span class="badge" :class="status(r.id)">{{labels[status(r.id)]}}</span>
+          <span class="badge" :class="statusUnavailable ? 'paused' : status(r.id)">{{taskLabel(states[r.id])}}</span>
         </span>
         <small v-if="active(r.id)" class="block truncate">{{tabs[states[r.id].kind]}} · {{states[r.id].step}}</small>
         <small v-else-if="tab==='keys'" class="block truncate">{{r.autoKey.sequence || '未设置按键序列'}}</small>
@@ -227,6 +237,18 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
         </div>
       </template>
       <template v-else>
+      <section v-if="tab==='return'" class="return-status" :class="statusUnavailable ? 'paused' : returnState?.status"
+        aria-label="回点任务状态">
+        <strong class="badge" role="status">{{taskLabel(returnState)}}</strong>
+        <span v-if="statusUnavailable">未能读取最新状态，正在重连</span>
+        <span v-else-if="returnState?.status==='running' && returnState.phase==='monitoring'">
+          到点后继续运行 · 自动战斗{{returnState.battleState || '未确认'}}
+        </span>
+        <span v-else>{{returnState?.step || '启动回点后将显示当前阶段'}}</span>
+        <small v-if="!statusUnavailable && returnState?.status==='running'">
+          间隔 {{returnState.interval ?? role.interval}} 秒<span v-if="returnState.lastCheck"> · 最近巡检 {{returnState.lastCheck}}</span>
+        </small>
+      </section>
       <section v-if="tab==='return'" class="hero" :class="{cave:role.scene==='苗人洞'}">
         <p>{{role.name}}　/　回点目标</p>
         <h1>{{role.scene}} <span>({{role.x}}, {{role.y}})</span></h1>

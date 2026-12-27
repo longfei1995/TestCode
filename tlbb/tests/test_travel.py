@@ -239,6 +239,19 @@ class BattleTest(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
+    def testStatusContinuesMonitoringAfterArrival(self):
+        self.io.progress = Mock()
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        first = self.io.progress.call_args.kwargs
+        self.assertEqual((first["phase"], first["battleState"]), ("monitoring", "已开启"))
+        self.assertRegex(first["lastCheck"], r"^\d\d:\d\d:\d\d$")
+        self.io.progress.reset_mock()
+        self.task.cycle()
+        self.io.progress.assert_called_once()
+        self.assertEqual(self.io.progress.call_args.kwargs["phase"], "monitoring")
+        self.assertTrue(self.task.completed)
+
     def assertPaused(self, keys):
         with self.assertRaises(Uncertain):
             self.task.cycle()
@@ -715,8 +728,10 @@ class TravelTest(unittest.TestCase):
         self.assertEqual(self.io.keys, [self.key, "L"])
 
     def testWaitForManualReviveBeforeStarting(self):
+        self.io.progress = Mock()
         self.io.dead = True
         self.task.cycle()
+        self.io.progress.assert_called_once_with(phase="waitingRevive", battleState=None)
         self.assertTrue(self.io.dead)
         self.assertEqual(self.io.keys, [])
         self.assertFalse(self.task.completed)

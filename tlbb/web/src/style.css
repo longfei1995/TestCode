@@ -36,6 +36,11 @@ aside>div:first-child {padding:0 5px}
 .badge {font-size:12px;color:var(--sub);display:flex;align-items:center;gap:5px}
 .badge:before {content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
 .running {color:#108265}.paused,.stopping {color:#a55122}
+.return-status {position:sticky;top:66px;z-index:1;display:flex;align-items:center;flex-wrap:wrap;gap:4px 14px;
+  padding:10px 13px;margin-bottom:12px;background:white;border:1px solid var(--line);border-radius:10px;overflow-wrap:anywhere}
+.return-status .badge {color:inherit;font-size:13px;white-space:nowrap;font-weight:650}
+.return-status > span {color:#315f58;font-size:13px;flex:1 1 160px}
+.return-status small {font-variant-numeric:tabular-nums}
 .add {width:100%;background:transparent;border:1px dashed #a3bfba;margin-top:4px;color:var(--jade);height:41px}
 .hint {border-top:1px solid var(--line);margin:26px 3px;padding:17px 4px;font-size:12px;color:var(--sub);line-height:1.8}
 .hint span {font-weight:600;color:var(--jade);margin-bottom:5px}

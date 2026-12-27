@@ -1,5 +1,6 @@
 """雪原、苗人洞共用回点步骤。任务只使用本角色的配置和绑定窗口。"""
 import time
+from datetime import datetime
 
 from game_io import FrameExpired
 from return_vision import Uncertain
@@ -38,6 +39,14 @@ class ReturnTask:
         self.nextDeathCheck = 0
         self.travelDeadline = None
         self.restoringBattle = False
+
+    def setPhase(self, phase, battleState=None):
+        progress = getattr(self.io, "progress", None)
+        if progress is not None:
+            values = dict(phase=phase, battleState=battleState)
+            if battleState is not None:
+                values["lastCheck"] = datetime.now().strftime("%H:%M:%S")
+            progress(**values)
 
     def see(self, front=False, beforeInput=False):
         view = self.io.see(front=front)
@@ -596,12 +605,14 @@ class ReturnTask:
                 io.key(summon["key"])
             io.wait(0.8)
         self.startBattle(actions["battle"]["key"])
-        io.report("已到达目标，回点完成")
+        self.setPhase("monitoring", "已开启")
+        io.report("已到达目标，回点完成，继续监测")
 
     def monitorBattle(self, view, xy):
         """战斗中允许追怪。没有提示不表示已经关闭。"""
         io = self.io
         state = self.battleStatus(view)
+        self.setPhase("monitoring", state)
         if state != "已关闭" or xy is None:
             io.report(f"监测中 · {view.mapName or self.scene} · 自动战斗{state}")
             return
@@ -617,11 +628,13 @@ class ReturnTask:
             io.report("未连续确认原地关闭自动战斗，继续监测")
             return
         io.report("连续确认自动战斗关闭，重新核对目标位置并恢复战斗")
+        self.setPhase("returning")
         self.completed = False
         self.restoringBattle = True
 
     def revive(self):
         self.completed = self.restoringBattle = False
+        self.setPhase("reviving")
         self.transition("死亡后起身", lambda v: v.revive(),
                         lambda v: v.position()[0] == "地府" and not v.revive(), 8)
 
@@ -651,6 +664,7 @@ class ReturnTask:
         if view.revive():
             self.completed = self.restoringBattle = False
             if not self.role["revive"]:
+                self.setPhase("waitingRevive")
                 io.report("未开启死亡后立即起身，等待手动起身")
                 return
             self.revive()
@@ -674,6 +688,7 @@ class ReturnTask:
                     io.report("未连续确认换图，继续监测")
                     return
         self.completed = False
+        self.setPhase("returning")
         self.leftHell = scene != "地府"
         self.inTrip = True
         if recovering and scene:
@@ -721,6 +736,7 @@ class ReturnTask:
                         self.revive()
                     except RouteFailure as exc:
                         reason = str(exc)
+            self.setPhase("retrying")
             io.report(f"{reason} · {delay} 秒后重新定位")
             io.wait(delay)
             recovering = True
