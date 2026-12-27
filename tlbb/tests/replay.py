@@ -34,10 +34,18 @@ def recognize(path, mountOnly=False):
         ("大理选项", view.dali),
         ("世界地图雪原", lambda: view.worldTarget("雪原")),
         ("世界地图苗人洞", lambda: view.worldTarget("苗人洞")),
+        ("世界地图汗血岭", lambda: view.worldTarget("汗血岭")),
     ):
         box = query()
         if box:
             result[name] = vars(box)
+    if view.sceneLayout("汗血岭"):
+        result["汗血岭场景图"] = True
+        button = view.confirm("汗血岭")
+        if button:
+            result["汗血岭跨图确认"] = vars(button)
+        elif ground := view.sceneTarget("汗血岭"):
+            result["汗血岭草地"] = vars(ground)
     result["扩大搜索"] = sorted(view.expanded)
     return result
 

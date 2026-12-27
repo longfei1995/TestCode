@@ -34,6 +34,9 @@ const binding = (w:GameWindow) => w.pid + '/' + w.hwnd
 let api:Bridge, timer:number, loading=false, revision=0, previewRevision=0
 function notify(text:string, bad=false){message.value=text;error.value=bad}
 function fail(e:unknown){notify(e instanceof Error ? e.message : String(e),true)}
+function applyScenePreset(current:Role){
+  if(current.scene==='汗血岭') Object.assign(current,{x:82,y:53})
+}
 async function run(work:()=>Promise<void>){
   if (busy.value) return
   busy.value=true
@@ -281,7 +284,9 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
           <h2><Waypoints/>回点设置</h2>
           <div class="fields">
             <label>角色名<input v-model="role.name" maxlength="24"/></label>
-            <label>目标地图<select v-model="role.scene"><option>雪原</option><option>苗人洞</option></select></label>
+            <label>目标地图<select v-model="role.scene" @change="applyScenePreset(role)">
+              <option>雪原</option><option>苗人洞</option><option>汗血岭</option>
+            </select></label>
             <label>X 坐标<input type="number" v-model.number="role.x" min="0" max="999"/></label>
             <label>Y 坐标<input type="number" v-model.number="role.y" min="0" max="999"/></label>
             <label>检查间隔（秒）<input type="number" v-model.number="role.interval" min="1" max="3600"/></label>

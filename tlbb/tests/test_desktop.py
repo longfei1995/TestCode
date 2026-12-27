@@ -435,6 +435,63 @@ class VisionTest(unittest.TestCase):
         with self.assertRaisesRegex(Uncertain, "多个"):
             view.confirm("雪原")
 
+    def testRidgeWorldNeedsIconAboveLabelAtLeftEdge(self):
+        image = np.full((720, 1280, 3), 180, np.uint8)
+        words = [("楼兰", Box(122, 300, 41, 25)), ("洛阳", Box(600, 410, 44, 22))]
+        view = ReturnVision(image)
+        view.words = lambda area: [item for item in words if item[1].x >= area.x]
+        cv2.circle(image, (65, 296), 6, (40,)*3, 2)
+        words.append(("汗血岭大宛", Box(7, 300, 75, 28)))
+        self.assertIsNone(view.worldTarget("汗血岭"))
+        cv2.fillPoly(image, [np.array([[31, 302], [36, 293], [42, 293], [47, 302]])], (60,)*3)
+        self.assertEqual(view.worldTarget("汗血岭").point(), (40, 298))
+        words[-1] = ("汗血岭", Box(9, 305, 42, 16))
+        self.assertEqual(view.worldTarget("汗血岭").point(), (40, 298))
+        words.append(("汗血岭", Box(240, 120, 44, 18)))
+        with self.assertRaisesRegex(Uncertain, "多个"):
+            view.worldTarget("汗血岭")
+
+    def testRidgeSceneGrassAndConfirmation(self):
+        image = np.zeros((1826, 2558, 3), np.uint8)
+        view = ReturnVision(image)
+        words = [("汗血岭", Box(1073, 108, 125, 33)),
+                 ("点击按钮缩放地图", Box(1967, 157, 209, 32)),
+                 ("左键点击地图即可自动跨场景寻路", Box(812, 1657, 650, 28))]
+        view.words = Mock(return_value=words)
+        image[900:950, 920:965] = (110, 72, 50)
+        self.assertIsNone(view.sceneTarget("汗血岭"))
+        image[900:950, 920:965] = (14, 74, 51)
+        self.assertEqual(view.sceneTarget("汗血岭").point(), (942, 925))
+        self.assertIsNone(view.sceneTarget("苗人洞"))
+        button = Box(1379, 1078, 61, 27)
+        words.extend([("你确认要开启跨场景自动寻路吗？", Box(1093, 960, 383, 29)),
+                      ("确定", button), ("取消", Box(1454, 1077, 62, 31))])
+        self.assertIsNone(view.sceneTarget("汗血岭"))
+        self.assertEqual(view.confirm("汗血岭"), button)
+        self.assertIsNone(view.confirm("雪原"))
+        words.append(("前往苗人洞", Box(1190, 855, 130, 29)))
+        self.assertIsNone(view.confirm("汗血岭"))
+        words.pop()
+        words.pop(0)
+        self.assertIsNone(view.confirm("汗血岭"))
+
+    def testRidgeSmallTitleAndJoinedButtonsNeedSeparateReadings(self):
+        view = ReturnVision(self.image)
+        button = Box(689, 428, 29, 16)
+        buttons = [("确定", button), ("取消", Box(729, 428, 30, 16))]
+        def words(area, zoom=None):
+            if zoom == 3:
+                return [("汗血岭", Box(538, 54, 60, 16))] if area.y == 0 else buttons
+            return [("点击按钮缩放地图", Box(981, 77, 110, 20)),
+                    ("左键点击地图即可自动跨场景寻路", Box(404, 650, 328, 18)),
+                    ("你确认要开启跨场景自动寻路吗？", Box(547, 370, 192, 14)),
+                    ("确定取消", Box(686, 424, 76, 21))]
+        view.words = words
+        self.assertTrue(view.travelBlocked())
+        self.assertEqual(view.confirm("汗血岭"), button)
+        buttons.pop()
+        self.assertIsNone(view.confirm("汗血岭"))
+
     def testMiaoWorldClicksCaveNotLabelOrAdjacentRing(self):
         for scale in (0.75, 1, 1.25):
             def b(x, y, w, h):
@@ -479,6 +536,15 @@ class VisionTest(unittest.TestCase):
 
 
 class RoleTest(unittest.TestCase):
+    def testRidgeDestinationPersists(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = RoleStore(folder)
+            role = next(iter(store.roles.values()))
+            self.assertEqual(role["scene"], "雪原")
+            store.save(dict(role, scene="汗血岭", x=82, y=53))
+            saved = RoleStore(folder).roles[role["id"]]
+            self.assertEqual(saved, dict(role, scene="汗血岭", x=82, y=53))
+
     def testFrameTimeoutDefaultsAndPersistence(self):
         role = newRole()
         self.assertEqual(role.pop("frameTimeout"), 30)

@@ -6,11 +6,10 @@ from pathlib import Path
 import yaml
 
 from auto_key import validateAutoKey
-from game_param import getWebConfigDir
+from game_param import getWebConfigDir, kMaps
 
 kActions = ("dismount", "summon", "battle")
 kKeys = [f"F{i}" for i in range(1, 13)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-kMaps = ("雪原", "苗人洞")
 kDefaultAutoKey = dict(sequence="", intervalMs=300)
 kDefaultFrameTimeout = 30
 

@@ -14,7 +14,7 @@ export interface ClickConfig {
 export interface Role {
   id: string
   name: string
-  scene: '雪原' | '苗人洞'
+  scene: '雪原' | '苗人洞' | '汗血岭'
   x: number
   y: number
   interval: number

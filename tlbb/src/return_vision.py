@@ -7,12 +7,15 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from game_param import kMaps
+
 kLabels = {
     "地府": ("地府",), "雪原": ("银皑雪原", "银雪原", "雪原"), "苗人洞": ("苗人洞",),
+    "汗血岭": ("汗血岭",),
     "大理": ("大理", "大理城"), "孟婆": ("孟婆",), "出窍": ("出窍",),
     "确定": ("确定", "确认"), "世界地图": ("世界地图", "世界地图界面"),
 }
-kRoutes = {label: scene for scene in ("地府", "大理", "雪原", "苗人洞")
+kRoutes = {label: scene for scene in ("地府", "大理", *kMaps)
            for label in kLabels[scene]}
 kDialog = (0.24, 0.20, 0.76, 0.80)
 kWideDialog = (0.15, 0.1, 0.85, 0.9)
@@ -552,7 +555,7 @@ class ReturnVision:
         for raw, _ in self.words(kDialog):
             text = normalize(raw)
             hint = next((hint for hint in hints if hint in text), None)
-            if hint or text in ("确定", "确认", "取消"):
+            if hint or text in ("确定", "确认", "取消", "确定取消", "确认取消") or "开启跨场景自动寻路" in text:
                 self.blockReason = f"画面出现“{hint or text}”"
                 return True
         return False
@@ -753,6 +756,13 @@ class ReturnVision:
             prompts = [b for t, b in words if re.fullmatch(r"[你您]确认要开启跨场景自动寻路吗\??", t)]
             if not hints and prompts and self.sceneLayout(scene):
                 prompt = unique(prompts, "跨场景寻路提示")
+                # 小窗口中两个相邻按钮可能连读。放大复读，仍须定位两份独立文字。
+                joined = unique([b for t, b in words if t in ("确定取消", "确认取消")], "跨图按钮")
+                if joined:
+                    pad = joined.h
+                    row = Box(joined.x-pad, joined.y-pad, joined.w+2*pad, joined.h+2*pad)
+                    words.extend((normalize(t), b) for t, b in self.words(row, 3)
+                                 if normalize(t) in ("确定", "确认", "取消"))
                 cancel = unique([b for t, b in words if t == "取消"], "取消")
                 button = unique([b for t, b in words if t in kLabels["确定"]], "确定")
                 if (button and cancel and 0 < cancel.x-button.x < 3*button.w and
@@ -767,8 +777,8 @@ class ReturnVision:
                 def nearby(b):
                     return abs(x-b.point()[0]) < 0.2*self.w and 0 < y-b.point()[1] < 0.26*self.h
 
-                other = "苗人洞" if scene == "雪原" else "雪原"
-                if any(nearby(b) and other in t for t, b in words):
+                if any(nearby(b) and any(other in t for other in kMaps if other != scene)
+                       for t, b in words):
                     return None
                 if any(nearby(b) for b in hints):
                     self.hits["确定"] = button
@@ -777,15 +787,22 @@ class ReturnVision:
 
     def sceneLayout(self, scene):
         """场景图可能被跨图弹窗遮住，标题、缩放说明和底部操作提示须同时可见。"""
-        if scene not in ("雪原", "苗人洞"):
+        if scene not in kMaps:
             return None
         words = [(normalize(t), b) for t, b in self.words(kWorld)]
         footer = unique([b for t, b in words if "左键点击地图" in t and "跨场景寻路" in t], "跨场景寻路")
         if not footer:
             return None
-        title = unique([b for t, b in words if t in kLabels[scene] and
-                        abs(b.point()[0]-footer.point()[0]) < footer.w*0.1 and
-                        footer.y-b.y > self.h*0.4], scene + "场景图标题")
+
+        def findTitle(items):
+            return unique([b for t, b in items if normalize(t) in kLabels[scene] and
+                           abs(b.point()[0]-footer.point()[0]) < footer.w*0.1 and
+                           footer.y-b.y > self.h*0.4], scene + "场景图标题")
+
+        title = findTitle(words)
+        if not title and scene == "汗血岭":
+            # 小窗口中的金色标题容易漏读，沿底部提示的中轴放大复核。
+            title = findTitle(self.words(Box(footer.x, 0, footer.w, self.h//4), 3))
         if not title or not any("缩放地图" in t and b.x > title.x+title.w and
                                 0 < b.y-title.y < title.h*4 for t, b in words):
             return None
@@ -799,18 +816,28 @@ class ReturnVision:
         title, footer = layout
         x, y = title.point()[0], (title.point()[1]+footer.point()[1])//2
         r = max(4, title.h//2)
-        if scene == "苗人洞":
-            # 苗人洞实拍是暖棕色岩地，中心有桥和暗沟。只选连续、低纹理的岩地，
-            # 并将采样限制在场景图内部；蓝水、浅色图标和覆盖层不能充当地面。
-            for fx, fy in ((1, 0.3), (1, 0), (-1, 0), (0, 0), (-0.6, -0.6)):
+        if scene in ("苗人洞", "汗血岭"):
+            if scene == "汗血岭":
+                # 地图左中部有开阔草地，避开右下角的大宛出口、河道和山石。
+                if self.travelBlocked():
+                    return None
+                offsets = ((-1.55, 0.22), (-1.7, 0), (-1.35, -0.1), (-1, 0), (0, 0))
+            else:
+                # 苗人洞中心有桥和暗沟，优先选右侧暖棕色岩地。
+                offsets = ((1, 0.3), (1, 0), (-1, 0), (0, 0), (-0.6, -0.6))
+            for fx, fy in offsets:
                 cx, cy = x+round(fx*title.w), y+round(fy*title.w)
                 ground = Box(cx-r, cy-r, 2*r, 2*r)
                 if self.clip(ground) != ground:
                     continue
                 tile = self.crop(ground).astype(np.int16)
                 blue, green, red = (tile[:, :, i] for i in range(3))
-                earth = ((red >= 48) & (red <= 160) & (red-green >= 18) &
-                         (green-blue >= 5) & (green-blue <= 48))
+                if scene == "汗血岭":
+                    earth = ((green >= 48) & (green <= 125) & (green-blue >= 30) &
+                             (green-red >= 3) & (red-blue >= 15))
+                else:
+                    earth = ((red >= 48) & (red <= 160) & (red-green >= 18) &
+                             (green-blue >= 5) & (green-blue <= 48))
                 if earth.mean() >= 0.85 and tile.std(axis=(0, 1)).max() < 20:
                     self.hits["场景图标题"] = title
                     self.hits["跨场景寻路"] = ground
@@ -847,13 +874,17 @@ class ReturnVision:
                 icons.append(icon)
         return unique(icons, "雪原图标")
 
-    def miaoIcon(self, label):
-        """在苗人洞地名下识别扁拱形入口，排除更靠右的圆圈与地名。"""
+    def caveIcon(self, label, scene):
+        """苗人洞入口在地名下，汗血岭入口在地名右上。两者都要排除右侧圆圈。"""
         x, _ = label.point()
         w = label.w
-        bottom = label.y + label.h
+        ridge = scene == "汗血岭"
+        edge = label.y if ridge else label.y + label.h
+        if ridge:
+            x += round(w*0.23)
         reach = round(w*0.55)
-        area = self.clip(Box(x-reach, bottom-round(w*0.035), 2*reach, round(w*0.57)))
+        top = edge-round(w*(0.46 if ridge else 0.035))
+        area = self.clip(Box(x-reach, top, 2*reach, round(w*0.57)))
         if area.w < 4 or area.h < 4:
             return None
         gray = cv2.cvtColor(self.crop(area), cv2.COLOR_BGR2GRAY)
@@ -863,16 +894,18 @@ class ReturnVision:
             a, b, width, height = cv2.boundingRect(contour)
             icon = Box(area.x+a, area.y+b, width, height)
             cx, cy = icon.point()
+            offset = edge-cy if ridge else cy-edge
             if (0.27*w <= width <= 0.50*w and 0.15*w <= height <= 0.34*w and
                     1.35 <= width/height <= 2.6 and abs(cx-x) < 0.21*w and
-                    0.05*w < cy-bottom < 0.36*w and
+                    (0 if ridge else 0.05*w) < offset < 0.36*w and
                     cv2.contourArea(contour) > 0.38*width*height):
                 icons.append(icon)
-        return unique(icons, "苗人洞图标")
+        return unique(icons, scene + "图标")
 
     def worldTarget(self, scene, requireIcon=True):
         # 雪原可能贴近上沿，直接搜索完整地图并在整个范围内检查唯一性。
-        area = self.search("世界地图", kWorld)
+        # 汗血岭贴近左边框，常规范围会裁掉地名和入口。
+        area = self.search("世界地图", (0, *kWorld[1:]) if scene == "汗血岭" else kWorld)
         words = [(normalize(t), b) for t, b in self.words(area)]
         names = {t for t, _ in words}
         cities = {"大理", "苏州", "洛阳", "束河古镇", "楼兰", "洱海", "无量山"}
@@ -881,6 +914,10 @@ class ReturnVision:
             return None
         targets = []
         for text, box in words:
+            # 仅在世界地图拆分连读的相邻地名，保留左侧三字供入口轮廓复核。
+            if scene == "汗血岭" and text == "汗血岭大宛":
+                targets.append(Box(box.x, box.y, round(box.w*3/5), box.h))
+                continue
             if scene == "雪原" and text not in kLabels[scene] and resemblesSnow(text):
                 self.snowCandidates.add(box)
                 continue
@@ -913,9 +950,9 @@ class ReturnVision:
                 if normal or hovered:
                     targets.append(box)
         hit = unique(targets, scene)
-        if hit and scene in ("雪原", "苗人洞"):
+        if hit and scene in kMaps:
             self.hits[scene + "地名"] = hit
-            icon = self.snowIcon(hit) if scene == "雪原" else self.miaoIcon(hit)
+            icon = self.snowIcon(hit) if scene == "雪原" else self.caveIcon(hit, scene)
             hit = icon if icon or requireIcon else hit
         if hit:
             self.hits[scene] = hit

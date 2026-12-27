@@ -1,6 +1,8 @@
 import os
 import sys
 
+kMaps = ("雪原", "苗人洞", "汗血岭")
+
 
 def getBasePath():
     """返回源码目录或 PyInstaller 资源目录。"""

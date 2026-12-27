@@ -11,15 +11,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from return_vision import ReturnVision, Uncertain
 
 
-def form(scale=1, filled=False, label="移动"):
+def form(scale=1, filled=False, label="移动", coords=(107, 109)):
     image = Image.new("RGB", (160, 36), "#262626")
     draw = ImageDraw.Draw(image)
     font = ImageFont.truetype("msyh.ttc", 12)
     draw.text((17, 17), "坐标", font=font, fill="gold", anchor="mm")
-    for x, number in ((36, "107"), (68, "109")):
+    for x, number in zip((36, 68), coords):
         draw.rectangle((x-1, 9, x+27, 26), fill="black", outline="#998855")
         if filled:
-            draw.text((x+13, 17), number, font=font, fill="white", anchor="mm")
+            draw.text((x+13, 17), str(number), font=font, fill="white", anchor="mm")
     draw.rectangle((99, 9, 136, 26), fill="#271700", outline="#bf9b61")
     draw.text((118, 17), label, font=font, fill="gold", anchor="mm")
     return cv2.resize(np.array(image)[:, :, ::-1], None, fx=scale, fy=scale)
@@ -60,17 +60,18 @@ class RecognitionTest(unittest.TestCase):
 
     def testSyntheticScreens(self):
         for w, h, scale in ((1024, 768, 1), (1280, 720, 1.25), (1920, 1080, 1.5)):
-            for scene in ("雪原", "苗人洞", "地府"):
+            for scene in ("雪原", "苗人洞", "地府", "汗血岭"):
                 with self.subTest(size=(w, h), scene=scene):
+                    coords = (82, 53) if scene == "汗血岭" else (107, 109)
                     image = Image.new("RGB", (w, h))
                     draw = ImageDraw.Draw(image)
                     x = w-round(102*scale)
                     draw.text((x, round(18*scale)), scene, font=ImageFont.truetype("msyhbd.ttc", round(15*scale)),
                               fill="gold", anchor="mm")
-                    draw.text((x, round(39*scale)), "107   109", font=ImageFont.truetype("msyh.ttc", round(13*scale)),
+                    draw.text((x, round(39*scale)), f"{coords[0]}   {coords[1]}", font=ImageFont.truetype("msyh.ttc", round(13*scale)),
                               fill="white", anchor="mm")
                     view = ReturnVision(np.array(image)[:, :, ::-1])
-                    self.assertEqual(view.position(), (scene, (107, 109)))
+                    self.assertEqual(view.position(), (scene, coords))
 
     def testPanelScales(self):
         for factor in (0.8, 1, 1.25, 1.5, 2):
@@ -95,14 +96,16 @@ class RecognitionTest(unittest.TestCase):
             ReturnVision(image).panel()
 
     def testFilledForm(self):
-        image = np.zeros((720, 1280, 3), np.uint8)
-        image[300:336, 910:1070] = form(filled=True)
-        view = ReturnVision(image)
-        panel = view.panel()
-        self.assertIn("坐标栏", view.expanded)
-        self.assertIsNotNone(panel)
-        self.assertTrue(view.verifyFields(panel, (107, 109)))
-        self.assertFalse(view.verifyFields(panel, (109, 107)))
+        for coords in ((107, 109), (82, 53)):
+            with self.subTest(coords=coords):
+                image = np.zeros((720, 1280, 3), np.uint8)
+                image[300:336, 910:1070] = form(filled=True, coords=coords)
+                view = ReturnVision(image)
+                panel = view.panel()
+                self.assertIn("坐标栏", view.expanded)
+                self.assertIsNotNone(panel)
+                self.assertTrue(view.verifyFields(panel, coords))
+                self.assertFalse(view.verifyFields(panel, coords[::-1]))
 
     def testDuplicateAcrossSearchRegions(self):
         image = np.zeros((720, 1280, 3), np.uint8)
