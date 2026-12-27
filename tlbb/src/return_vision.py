@@ -95,6 +95,19 @@ def parseCoords(text):
     return (int(m[1]), int(m[2])) if m else None
 
 
+def hasNameDot(mask, scale):
+    """文字末尾应有独立的小点，位置靠近字底。冒号的两个点不能合并成句点。"""
+    shapes = sorted(cv2.boundingRect(c) for c in cv2.findContours(
+        mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0])
+    if len(shapes) < 2:
+        return False
+    x, y, w, h = shapes[-1]
+    right = max(a+c for a, _, c, _ in shapes[:-1])
+    bottom = max(b+d for _, b, _, d in shapes[:-1])
+    return (scale <= min(w, h) and max(w, h) <= 3*scale
+            and 2*scale <= x-right <= 9*scale and abs(y+h-bottom) <= 3*scale)
+
+
 def unique(boxes, name):
     if len(boxes) > 1:
         raise Uncertain(f"检测到多个“{name}”，无法确认唯一目标")
@@ -178,6 +191,25 @@ class ReturnVision:
             self.hits[name] = result
         return result
 
+    def coordinatePair(self, x, left, y, right):
+        """小地图像素字体偶尔多读一位。只复核同排数字框，不猜测应删掉哪一位。"""
+        if len(x) <= 3 and len(y) <= 3:
+            return int(x), int(y)
+        if len(x) == len(y):
+            return None
+        values = []
+        for raw, box in ((x, left), (y, right)):
+            value = self.single(box)
+            if not re.fullmatch(r"\d{1,3}", value):
+                return None
+            # 合法的一侧须保持不变，超长的一侧另加留白复读。
+            if len(raw) == 4:
+                raw = self.single(Box(box.x-1, box.y-1, box.w+2, box.h+2))
+            if value != raw:
+                return None
+            values.append(int(value))
+        return tuple(values)
+
     def header(self, box):
         words = self.words(box, 4 if box.w <= 220 else 3)
         names, pairs, numbers = [], [], []
@@ -189,15 +221,17 @@ class ReturnVision:
             pair = parseCoords(raw)
             if pair:
                 pairs.append((pair, b))
-            elif re.fullmatch(r"\d{1,3}", raw):
-                numbers.append((int(raw), b))
+            elif re.fullmatch(r"\d{1,4}", raw):
+                numbers.append((raw, b))
         # 两个独立的数字框仅在同一行且间距合理时才能合并。
         for x, left in numbers:
             for y, right in numbers:
                 gap = right.x - (left.x+left.w)
                 if (-2 <= gap <= 3*left.h and right.x > left.x and
                         abs(left.point()[1]-right.point()[1]) < left.h*0.45):
-                    pairs.append(((x, y), Box(left.x, left.y, right.x+right.w-left.x, left.h)))
+                    xy = self.coordinatePair(x, left, y, right)
+                    if xy:
+                        pairs.append((xy, Box(left.x, left.y, right.x+right.w-left.x, left.h)))
         def alignedWith(title, digits):
             if title == digits:
                 return True
@@ -310,23 +344,8 @@ class ReturnVision:
                 return Box(area.x+round(x*scale), area.y+round(y*scale), round(28*scale), round(28*scale))
         return None
 
-    def detectMount(self):
-        scale, paired = self.mountScale()
-        if not scale:
-            self.mountReason = "无法定位头像状态条"
-            return None
-        left, top, right, bottom = (round(n*scale) for n in (90, 12, 203, 31))
-        name = self.single(Box(left, top, right-left, bottom-top))
-        if len(name) < 2:
-            self.mountReason = "头像名称不清晰"
-            return None
-        cx, cy = self.w//2, self.h//2
-        half = round(150*scale)
-        # 近景下头顶名字可能高出数百像素。先核实本人，再判断状态图标和高度。
-        top = max(0, cy-round(390*scale))
-        area = self.clip(Box(cx-half, top, 2*half, cy-top))
-        hsv = cv2.cvtColor(self.crop(area), cv2.COLOR_BGR2HSV)
-        purple = cv2.inRange(hsv, (105, 95, 155), (150, 255, 255))
+    def matchNames(self, purple, area, scale, portrait, name):
+        cx = self.w//2
         # 连接同一行的蓝紫色文字，要求与头像名称一致，避免把邻近玩家当作自己。
         mask = cv2.dilate(purple, np.ones((2*round(scale)+1, 2*round(4*scale)+1), np.uint8))
         found = []
@@ -342,6 +361,46 @@ class ReturnVision:
                 if text.replace('”', '"') == name.replace('”', '"'):
                     found.append(box)
                     break
+                # 头像可能漏读尾点，头顶描边可能将它读成冒号。两处都有点才接受。
+                if (text in (name+".", name+":") and
+                        hasNameDot(purple[y:y+h, x:x+w], scale)):
+                    gold = cv2.inRange(cv2.cvtColor(self.crop(portrait), cv2.COLOR_BGR2HSV),
+                                       (13, 60, 185), (40, 255, 255))
+                    if hasNameDot(gold, scale):
+                        found.append(box)
+                        break
+        return found
+
+    def detectMount(self):
+        scale, paired = self.mountScale()
+        if not scale:
+            self.mountReason = "无法定位头像状态条"
+            return None
+        left, top, right, bottom = (round(n*scale) for n in (90, 12, 203, 31))
+        portrait = Box(left, top, right-left, bottom-top)
+        name = self.single(portrait)
+        if len(name) < 2:
+            self.mountReason = "头像名称不清晰"
+            return None
+        cx, cy = self.w//2, self.h//2
+        half = round(150*scale)
+        # 近景下头顶名字可能高出数百像素。先核实本人，再判断状态图标和高度。
+        top = max(0, cy-round(390*scale))
+        area = self.clip(Box(cx-half, top, 2*half, cy-top))
+        hsv = cv2.cvtColor(self.crop(area), cv2.COLOR_BGR2HSV)
+        purple = cv2.inRange(hsv, (105, 95, 155), (150, 255, 255))
+        found = []
+        if scale >= 1.5:
+            # 大字号下，附近玩家的蓝字和特效容易与本人亮紫字粘连。
+            # 分色后分别核对全名，仍须在两组候选中唯一。
+            violet = cv2.inRange(hsv, (124, 95, 235), (131, 255, 255))
+            _, labels, stats, _ = cv2.connectedComponentsWithStats(violet)
+            keep = stats[:, cv2.CC_STAT_AREA] > 3*scale**2
+            keep[0] = False
+            violet[~keep[labels]] = 0
+            purple = cv2.subtract(purple, violet)
+            found.extend(self.matchNames(violet, area, scale, portrait, name))
+        found.extend(self.matchNames(purple, area, scale, portrait, name))
         if len(found) != 1:
             self.mountReason = "未匹配到本人头顶名称" if not found else "出现多个同名目标"
             return None
@@ -359,7 +418,9 @@ class ReturnVision:
         # 较高的步行名字只在红蓝条相互印证、名字紧靠中轴且字高吻合时接受。
         centered = paired and abs(box.point()[0]-cx) <= 6*scale
         maxLift, maxRatio = (70, 4.6) if centered else (56, 4.2)
-        if 32 <= lift/scale <= maxLift and 2.4 <= lift/box.h <= maxRatio:
+        # 大字号描边和尾点可使步行名字框高达 15 个界面单位。
+        minRatio = 2.1 if centered and scale >= 1.5 and box.h <= 15*scale else 2.4
+        if 32 <= lift/scale <= maxLift and minRatio <= lift/box.h <= maxRatio:
             self.mountReason = "本人名称处于步行高度"
             return False
         if 75 <= lift/scale <= 118 and 5.4 <= lift/box.h <= 8.8:
@@ -403,7 +464,7 @@ class ReturnVision:
         if signals:
             state, self.battleReason, self.hits["战斗提示"] = signals[0]
             return state
-        self.battleReason = "未识别到明确的自动战斗状态"
+        self.battleReason = "未识别到战斗开关提示，可打开自动战斗设置后再预览"
         return "未确认"
 
     def travelBlocked(self):

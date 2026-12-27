@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
+import win32api
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -101,6 +102,30 @@ class VisionTest(unittest.TestCase):
         self.assertIsNone(view.entry())
         self.image[174:182, 1158:1200] = (60, 180, 230)
         self.assertEqual(view.entry(), button)
+
+    def testRetryOverlongCoordinate(self):
+        view = ReturnVision(self.image)
+        title = ("洛阳", Box(1022, 38, 74, 27))
+        left, right = Box(1030, 75, 36, 18), Box(1088, 74, 38, 20)
+        for x, y, readings, expected in (
+            ("2010", "205", ["200", "200", "205"], (200, 205)),
+            ("200", "2015", ["200", "205", "205"], (200, 205)),
+            ("2010", "205", ["200", "201"], None),
+            ("2010", "205", ["200", "200", "206"], None),
+            ("2010", "205", ["2010"], None),
+            ("2010", "2015", [], None),
+        ):
+            with self.subTest(readings=readings):
+                view.words = Mock(return_value=[title, (x, left), (y, right)])
+                view.single = Mock(side_effect=readings)
+                self.assertEqual(view.header(Box(870, 0, 410, 148))[2], expected)
+
+    def testKeyAccessDenied(self):
+        io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
+        io.check = Mock()
+        io.keyboard.tapKey = Mock(side_effect=win32api.error(5, "PostMessage", "拒绝访问"))
+        with self.assertRaisesRegex(Uncertain, "F10.*运行权限"):
+            io.key("F10")
 
     def testOverlayAfterCursorMoveBlocksClick(self):
         io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())

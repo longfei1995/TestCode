@@ -93,6 +93,33 @@ class MountVisionTest(unittest.TestCase):
         self.assertEqual(view.ocr.call_count, 3)
         self.assertIn("步行", view.mountReason)
 
+    def testScaledWalkingNameWithTrailingDot(self):
+        def sample(portraitDot=True, overheadDot=True, name="小明：", shift=0):
+            image = np.zeros((1080, 1920, 3), np.uint8)
+            image[66:76, 164:420] = (0, 0, 240)
+            image[80:88, 164:334] = (235, 40, 15)
+            gold, purple = (100, 190, 240), (240, 55, 120)
+            image[32:54, 260:310] = gold
+            if portraitDot:
+                image[48:52, 324:328] = gold
+            image[461:485, 914+shift:990+shift] = purple
+            if overheadDot:
+                image[483:487, 1002+shift:1006+shift] = purple
+            # 脚下特效的零星像素不应拉高文字框。
+            image[487:491, 950:952] = image[489:491, 952:954] = purple
+            image[489:495, 980:984] = (240, 145, 155)
+            # 附近玩家的蓝字与本人紫字仅相隔几像素。
+            image[477:501, 856:910] = (255, 0, 0)
+            def ocr(crop, single):
+                return [("小明" if crop.shape[1] > 800 else name, 0.99)]
+            return ReturnVision(image, ocr)
+
+        self.assertIs(sample().mountState(), False)
+        self.assertIsNone(sample(portraitDot=False).mountState())
+        self.assertIsNone(sample(overheadDot=False).mountState())
+        self.assertIsNone(sample(name="小月：").mountState())
+        self.assertIsNone(sample(shift=18).mountState())
+
     def testStatusMessages(self):
         view = self.sample(42)
         for text in ("正在传送", "眩晕", "战斗中", "定身", "取消"):

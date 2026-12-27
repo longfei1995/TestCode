@@ -100,6 +100,8 @@ class GameIO:
         try:
             self.keyboard.tapKey(key, self.hwnd, self.stop, 0.1)
         except win32api.error as exc:
+            if exc.winerror == 5:
+                raise Uncertain(f"系统拒绝发送按键 {key}，请检查游戏和助手的运行权限是否一致") from exc
             raise Uncertain("无法发送按键 " + key) from exc
 
     def click(self, point, double=False):
