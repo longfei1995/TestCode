@@ -777,7 +777,7 @@ class ReturnVision:
 
     def sceneLayout(self, scene):
         """场景图可能被跨图弹窗遮住，标题、缩放说明和底部操作提示须同时可见。"""
-        if scene != "雪原":
+        if scene not in ("雪原", "苗人洞"):
             return None
         words = [(normalize(t), b) for t, b in self.words(kWorld)]
         footer = unique([b for t, b in words if "左键点击地图" in t and "跨场景寻路" in t], "跨场景寻路")
@@ -785,7 +785,7 @@ class ReturnVision:
             return None
         title = unique([b for t, b in words if t in kLabels[scene] and
                         abs(b.point()[0]-footer.point()[0]) < footer.w*0.1 and
-                        footer.y-b.y > self.h*0.4], "雪原场景图标题")
+                        footer.y-b.y > self.h*0.4], scene + "场景图标题")
         if not title or not any("缩放地图" in t and b.x > title.x+title.w and
                                 0 < b.y-title.y < title.h*4 for t, b in words):
             return None
@@ -799,6 +799,23 @@ class ReturnVision:
         title, footer = layout
         x, y = title.point()[0], (title.point()[1]+footer.point()[1])//2
         r = max(4, title.h//2)
+        if scene == "苗人洞":
+            # 苗人洞实拍是暖棕色岩地，中心有桥和暗沟。只选连续、低纹理的岩地，
+            # 并将采样限制在场景图内部；蓝水、浅色图标和覆盖层不能充当地面。
+            for fx, fy in ((1, 0.3), (1, 0), (-1, 0), (0, 0), (-0.6, -0.6)):
+                cx, cy = x+round(fx*title.w), y+round(fy*title.w)
+                ground = Box(cx-r, cy-r, 2*r, 2*r)
+                if self.clip(ground) != ground:
+                    continue
+                tile = self.crop(ground).astype(np.int16)
+                blue, green, red = (tile[:, :, i] for i in range(3))
+                earth = ((red >= 48) & (red <= 160) & (red-green >= 18) &
+                         (green-blue >= 5) & (green-blue <= 48))
+                if earth.mean() >= 0.85 and tile.std(axis=(0, 1)).max() < 20:
+                    self.hits["场景图标题"] = title
+                    self.hits["跨场景寻路"] = ground
+                    return ground
+            return None
         center = Box(x-r, y-r, 2*r, 2*r)
         tile = self.crop(center)
         # 雪原空地为蓝色。中心被弹窗、文字或建筑覆盖时不下令。
@@ -830,7 +847,30 @@ class ReturnVision:
                 icons.append(icon)
         return unique(icons, "雪原图标")
 
-    def worldTarget(self, scene):
+    def miaoIcon(self, label):
+        """在苗人洞地名下识别扁拱形入口，排除更靠右的圆圈与地名。"""
+        x, _ = label.point()
+        w = label.w
+        bottom = label.y + label.h
+        reach = round(w*0.55)
+        area = self.clip(Box(x-reach, bottom-round(w*0.035), 2*reach, round(w*0.57)))
+        if area.w < 4 or area.h < 4:
+            return None
+        gray = cv2.cvtColor(self.crop(area), cv2.COLOR_BGR2GRAY)
+        dark = cv2.inRange(gray, 0, 105)
+        icons = []
+        for contour in cv2.findContours(dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            a, b, width, height = cv2.boundingRect(contour)
+            icon = Box(area.x+a, area.y+b, width, height)
+            cx, cy = icon.point()
+            if (0.27*w <= width <= 0.50*w and 0.15*w <= height <= 0.34*w and
+                    1.35 <= width/height <= 2.6 and abs(cx-x) < 0.21*w and
+                    0.05*w < cy-bottom < 0.36*w and
+                    cv2.contourArea(contour) > 0.38*width*height):
+                icons.append(icon)
+        return unique(icons, "苗人洞图标")
+
+    def worldTarget(self, scene, requireIcon=True):
         # 雪原可能贴近上沿，直接搜索完整地图并在整个范围内检查唯一性。
         area = self.search("世界地图", kWorld)
         words = [(normalize(t), b) for t, b in self.words(area)]
@@ -873,8 +913,10 @@ class ReturnVision:
                 if normal or hovered:
                     targets.append(box)
         hit = unique(targets, scene)
-        if hit and scene == "雪原":
-            hit = self.snowIcon(hit) or hit
+        if hit and scene in ("雪原", "苗人洞"):
+            self.hits[scene + "地名"] = hit
+            icon = self.snowIcon(hit) if scene == "雪原" else self.miaoIcon(hit)
+            hit = icon if icon or requireIcon else hit
         if hit:
             self.hits[scene] = hit
         return hit

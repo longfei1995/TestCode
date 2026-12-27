@@ -10,17 +10,44 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
+import cv2
 import win32api
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from game_io import FrameExpired, GameIO, Stopped
+from desktop_api import DesktopApi
 from return_task import ReturnTask, RouteFailure
 from return_vision import Box, ReturnVision, Uncertain, kDialog, Panel, parseCoords
 from role_config import RoleStore, newRole, validateRole
 from task_manager import TaskManager
 from vision_preview import previewShot
 from window_capture import Geometry, Shot, WindowCapture, WindowChanged, listWindows
+
+
+class ExportLogTest(unittest.TestCase):
+    def testExportsSelectedTaskAndHonorsCancel(self):
+        api = DesktopApi.__new__(DesktopApi)
+        api._tasks = Mock()
+        api._tasks.snapshot.return_value = {
+            "selected": {"kind": "return", "status": "paused", "logs": [
+                {"time": "10:01:02", "text": "后台消息已投递"},
+                {"time": "10:01:03", "text": "未识别到预期画面"},
+            ]},
+            "other": {"logs": [{"time": "11:00:00", "text": "另一个角色"}]},
+        }
+        api._window = Mock()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "report.txt"
+            api._window.create_file_dialog.side_effect = [None, (str(path),)]
+            self.assertEqual(api.exportLogs("selected"), "")
+            self.assertFalse(path.exists())
+            self.assertEqual(api.exportLogs("selected"), path.name)
+            body = path.read_text(encoding="utf-8-sig")
+            self.assertIn("10:01:02  后台消息已投递\n10:01:03  未识别到预期画面", body)
+            self.assertNotIn("另一个角色", body)
+        with self.assertRaisesRegex(ValueError, "没有"):
+            api.exportLogs("missing")
 
 
 class WindowTest(unittest.TestCase):
@@ -149,13 +176,72 @@ class VisionTest(unittest.TestCase):
         bounds = Geometry(0, 0, 1280, 720, 96)
         io.shot = Shot(self.image, bounds, "模拟", time.monotonic())
         io.camera.bounds = Mock(return_value=bounds)
-        with patch("game_io.win32gui") as gui, patch("game_io.win32api") as api:
+        with patch("game_io.win32gui") as gui, patch("game_io.win32api") as api, \
+                patch("game_io.sendMouseButton") as send:
             gui.GetForegroundWindow.return_value = 5
             gui.GetAncestor.side_effect = [5, 6]
             api.GetCursorPos.return_value = (42, 53)
             with self.assertRaisesRegex(Uncertain, "遮挡"):
                 io.click((42, 53))
-            api.mouse_event.assert_not_called()
+            send.assert_not_called()
+
+    def testBackgroundClickIsRejectedWithoutAnyInput(self):
+        io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
+        bounds = Geometry(10, 20, 1280, 720, 96)
+        io.shot = Shot(self.image, bounds, "模拟", time.monotonic())
+        io.camera.bounds = Mock(return_value=bounds)
+        io.wait = Mock()
+        with patch("game_io.win32api.PostMessage") as post, patch("game_io.sendMouseButton") as send:
+            with self.assertRaisesRegex(Uncertain, "仅支持前台"):
+                io.click((42, 53))
+        post.assert_not_called()
+        send.assert_not_called()
+
+    def testForegroundClickUsesClientOriginAndReleases(self):
+        io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
+        io.foreground = True
+        bounds = Geometry(10, 20, 1280, 720, 144)
+        io.shot = Shot(self.image, bounds, "模拟", time.monotonic())
+        io.camera.bounds = Mock(return_value=bounds)
+        io.wait = Mock()
+        with patch("game_io.win32gui") as gui, patch("game_io.win32api") as api, \
+                patch("game_io.sendMouseButton") as send:
+            gui.GetForegroundWindow.return_value = 5
+            gui.GetAncestor.return_value = 5
+            api.GetCursorPos.return_value = (52, 73)
+            io.click((42, 53))
+        api.SetCursorPos.assert_called_once_with((52, 73))
+        self.assertEqual([entry.args[0] for entry in send.call_args_list], [2, 4])
+        self.assertIn("DPI 144", io.report.call_args.args[0])
+
+    def testSendInputZeroIsReportedAsRejected(self):
+        from game_io import sendMouseButton
+        with patch("game_io.ctypes.WinDLL") as library:
+            library.return_value.SendInput.return_value = 0
+            with self.assertRaisesRegex(Uncertain, "未接受前台鼠标按下"):
+                sendMouseButton(2)
+
+    def testCursorMoveFailureNeverPressesMouseButton(self):
+        io = GameIO(5, 2, threading.Event(), Mock(), threading.RLock())
+        io.foreground = True
+        bounds = Geometry(10, 20, 1280, 720, 96)
+        io.shot = Shot(self.image, bounds, "模拟", time.monotonic())
+        io.camera.bounds = Mock(return_value=bounds)
+        with patch("game_io.win32gui") as gui, patch("game_io.sendMouseButton") as send, \
+                patch("game_io.win32api.SetCursorPos", side_effect=win32api.error(0, "SetCursorPos", "")):
+            gui.GetForegroundWindow.return_value = 5
+            gui.GetAncestor.return_value = 5
+            with self.assertRaisesRegex(Uncertain, "SetCursorPos.*未发送点击"):
+                io.click((42, 53))
+        send.assert_not_called()
+
+    def testNativeCaptureExceptionDoesNotBypassFallback(self):
+        camera = WindowCapture(5, 2)
+        camera.bounds = Mock(return_value=Geometry(0, 0, 1280, 720, 96))
+        camera._start = Mock(side_effect=Exception("GraphicsCaptureItem"))
+        with patch("window_capture.win32gui.GetForegroundWindow", return_value=6):
+            self.assertIsNone(camera.take())
+        self.assertIn("GraphicsCaptureItem", camera.reason)
 
     def testNpcListAndDialog(self):
         view = ReturnVision(self.image)
@@ -261,7 +347,9 @@ class VisionTest(unittest.TestCase):
                         with self.assertRaisesRegex(FrameExpired, f"时限 {limit} 秒"):
                             io.key("M")
                         io.keyboard.tapKey.assert_not_called()
-                        with patch("game_io.win32api.PostMessage"), self.assertRaises(FrameExpired):
+                        io.foreground = True
+                        with patch("game_io.win32gui.GetForegroundWindow", return_value=1), \
+                                self.assertRaises(FrameExpired):
                             io.click((40, 60))
                     else:
                         self.assertEqual(io.key("M"), age)
@@ -271,7 +359,10 @@ class VisionTest(unittest.TestCase):
         words = [([[20, 5], [80, 25]], "雪原", 0.99)]
         self.assertIsNone(ReturnVision(self.image, lambda _: words).worldTarget("雪原"))
         words.append(([[50, 2], [90, 22]], "世界地图", 0.99))
-        self.assertIsNotNone(ReturnVision(self.image, lambda _: words).worldTarget("雪原"))
+        view = ReturnVision(self.image, lambda _: words)
+        self.assertIsNone(view.worldTarget("雪原"))
+        self.assertTrue(view.worldVisible)
+        self.assertIsNotNone(view.worldTarget("雪原", requireIcon=False))
 
     def testLargeMapSharesOneScanWithDialogs(self):
         image = np.zeros((1828, 2560, 3), np.uint8)
@@ -285,7 +376,8 @@ class VisionTest(unittest.TestCase):
         view = ReturnVision(image, ocr)
         self.assertIsNone(view.revive())
         self.assertIsNone(view.confirm("雪原"))
-        self.assertEqual(view.worldTarget("雪原").point(), (1308, 107))
+        self.assertEqual(view.worldTarget("雪原", requireIcon=False).point(), (1308, 107))
+        self.assertIsNone(view.worldTarget("雪原"))
         ocr.assert_called_once()
         ocr.return_value = cities + [snow] + nearby[:1]
         self.assertIsNone(ReturnVision(image, ocr).worldTarget("雪原"))
@@ -342,6 +434,41 @@ class VisionTest(unittest.TestCase):
         view.words.return_value = words + [ok]
         with self.assertRaisesRegex(Uncertain, "多个"):
             view.confirm("雪原")
+
+    def testMiaoWorldClicksCaveNotLabelOrAdjacentRing(self):
+        for scale in (0.75, 1, 1.25):
+            def b(x, y, w, h):
+                return Box(*(round(n*scale) for n in (x, y, w, h)))
+            image = np.full((round(700*scale), round(900*scale), 3), 170, np.uint8)
+            words = [("世界地图", b(400, 80, 120, 25)), ("苗人洞", b(420, 440, 90, 36))]
+            cv2.circle(image, (round(491*scale), round(505*scale)), round(12*scale), (50,)*3, 2)
+            view = ReturnVision(image)
+            view.words = Mock(return_value=words)
+            self.assertIsNone(view.worldTarget("苗人洞"))
+            self.assertTrue(view.worldVisible)
+            points = np.rint(np.array([[441, 495], [449, 478], [468, 476], [476, 495]])*scale).astype(np.int32)
+            cv2.fillPoly(image, [points], (70,)*3)
+            icon = view.worldTarget("苗人洞")
+            self.assertIsNotNone(icon)
+            self.assertGreater(icon.point()[1], words[1][1].y+words[1][1].h)
+            self.assertLess(icon.point()[0], round(480*scale))
+
+    def testMiaoSceneLayoutGroundAndWarning(self):
+        image = np.zeros((1080, 1920, 3), np.uint8)
+        title = ("苗人洞", Box(810, 65, 100, 20))
+        footer = ("左键点击地图即可自动跨场景寻路", Box(690, 970, 340, 20))
+        zoom = ("点击按钮缩放地图", Box(1340, 100, 140, 20))
+        view = ReturnVision(image)
+        view.words = Mock(return_value=[title, footer, zoom])
+        self.assertIsNotNone(view.sceneLayout("苗人洞"))
+        self.assertIsNone(view.sceneTarget("苗人洞"))
+        image[547:569, 948:972] = (31, 46, 78)
+        self.assertEqual(view.sceneTarget("苗人洞").point(), (960, 557))
+        self.assertIsNone(view.sceneTarget("雪原"))
+        view.words.return_value += [
+            ("你确认要开启跨场景自动寻路吗？", Box(780, 555, 320, 20)),
+            ("确定", Box(1000, 630, 44, 20)), ("取消", Box(1060, 630, 44, 20))]
+        self.assertIsNotNone(view.confirm("苗人洞"))
 
     def testLargeDialogKeepsClientCoordinatesAndBounds(self):
         words = [([[1100, 710], [1200, 735]], "角色死亡", 0.99),
@@ -483,6 +610,9 @@ class Replay:
     def sceneTarget(self, scene):
         return self.locate("场景图")
 
+    def sceneLayout(self, scene):
+        return self.sceneTarget(scene)
+
     def panel(self):
         return self.form if self.index in (1, 2, 7) else None
 
@@ -582,7 +712,7 @@ class MengpoTest(unittest.TestCase):
         self.io.position = position
         self.task.leaveHell()
         self.assertEqual(self.io.npcClicks, 1)
-        self.assertFalse(self.io.foreground)
+        self.assertTrue(self.io.foreground)
 
     def testDialogAlreadyVisible(self):
         self.io.index = 2
@@ -745,7 +875,7 @@ class FlowTest(unittest.TestCase):
         with self.assertRaisesRegex(RouteFailure, "寻找孟婆"):
             ReturnTask(newRole(), io).routeOnce(recovering=False)
         self.assertEqual(io.index, 1)
-        self.assertFalse(io.foreground)
+        self.assertTrue(io.foreground)
 
     def testArrivalMustBeConsecutive(self):
         io = Replay("雪原")

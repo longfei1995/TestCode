@@ -1,4 +1,6 @@
 """桌面端只暴露配置与任务接口。按键限定到绑定窗口，连点只能通过全局热键启动。"""
+from datetime import datetime
+from pathlib import Path
 from threading import Lock
 
 from mouse_clicker import ClickHotkeys
@@ -15,6 +17,7 @@ class DesktopApi:
         self._hotkeys = ClickHotkeys(self._tasks)
         self._enableHotkeys = enableHotkeys
         self._lock = Lock()
+        self._window = None
 
     def _binding(self, hwnd, pid):
         if not any(w["hwnd"] == hwnd and w["pid"] == pid for w in listWindows()):
@@ -83,6 +86,28 @@ class DesktopApi:
 
     def status(self):
         return self._tasks.snapshot()
+
+    def exportLogs(self, taskId):
+        """仅导出选中任务的内存日志，不读取配置或附加游戏截图。"""
+        from webview import FileDialog
+
+        state = self._tasks.snapshot().get(taskId)
+        if not state or not state["logs"]:
+            raise ValueError("该任务还没有可导出的日志")
+        if self._window is None:
+            raise RuntimeError("桌面窗口尚未就绪")
+        now = datetime.now()
+        result = self._window.create_file_dialog(
+            FileDialog.SAVE, save_filename=f"douzi-{state['kind']}-{now:%Y%m%d-%H%M%S}.txt",
+            file_types=("文本文件 (*.txt)",))
+        if not result:
+            return ""
+        path = Path(result if isinstance(result, str) else result[0])
+        lines = [f"豆子助手运行日志 · {now:%Y-%m-%d %H:%M:%S}",
+                 f"任务：{state['kind']} · 状态：{state['status']}", ""]
+        lines.extend(f"{line['time']}  {line['text']}" for line in state["logs"])
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+        return path.name
 
     def preview(self, hwnd, pid):
         self._binding(hwnd, pid)

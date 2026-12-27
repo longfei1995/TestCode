@@ -49,6 +49,7 @@ export interface Bridge {
   remove(id: string): Promise<void>
   windows(): Promise<GameWindow[]>
   status(): Promise<States>
+  exportLogs(id: string): Promise<string>
   start(role: Role, hwnd: number, pid: number): Promise<States>
   startAutoKey(role: Role, hwnd: number, pid: number): Promise<States>
   saveClickConfig(config: ClickConfig): Promise<ClickConfig>

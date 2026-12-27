@@ -45,6 +45,7 @@ def main():
     window = webview.create_window("豆子助手", url=str(index), js_api=api,
                                    width=1080, height=780, min_size=(800, 620),
                                    background_color="#F5F7F6", hidden=checking)
+    api._window = window
     window.events.closing += api._close
     ready = False
 

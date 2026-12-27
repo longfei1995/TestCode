@@ -178,6 +178,8 @@ class TravelIO:
         self.toggle = True
         self.mapName = "雪原"
         self.battleReason = "模拟提示"
+        self.panelOpen = False
+        self.escapeClosesPanel = True
 
     def battleState(self):
         return "已开启" if "L" in self.keys else "未确认"
@@ -207,10 +209,15 @@ class TravelIO:
     def travelBlocked(self):
         return self.blocked
 
+    def panel(self):
+        return self.panelOpen
+
     def key(self, key):
         self.keys.append(key)
         if self.toggle and key == "F10":
             self.mounted = not self.mounted
+        if key == "ESC" and self.escapeClosesPanel:
+            self.panelOpen = False
 
     def revive(self):
         return Box(0, 0, 10, 10) if self.dead else None
@@ -245,6 +252,36 @@ class BattleTest(unittest.TestCase):
         self.task.cycle()
         self.assertTrue(self.task.completed)
         self.assertEqual(self.io.keys, ["F10", "F5", "L"])
+
+    def testArrivalClosesPathPanelBeforeSummonAndBattle(self):
+        self.io.panelOpen = True
+        self.role["actions"]["summon"]["enabled"] = True
+        self.task.cycle()
+        self.assertTrue(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "ESC", "F5", "L"])
+        self.assertFalse(self.io.panelOpen)
+
+    def testArrivalPanelThatStaysOpenPreventsBattle(self):
+        self.io.panelOpen = True
+        self.io.escapeClosesPanel = False
+        with self.assertRaisesRegex(Uncertain, "仍未确认关闭"):
+            self.task.cycle()
+        self.assertFalse(self.task.completed)
+        self.assertEqual(self.io.keys, ["F10", "ESC"])
+
+    def testOneMissedPanelFrameDoesNotAllowBattle(self):
+        self.io.mounted = False
+        self.io.panel = Mock(side_effect=[True, False, True, True, True, True, True])
+        with self.assertRaisesRegex(Uncertain, "仍未确认关闭"):
+            self.task.finish()
+        self.assertEqual(self.io.keys, ["ESC"])
+
+    def testPanelReopeningAfterSummonPreventsBattle(self):
+        self.role["actions"]["summon"]["enabled"] = True
+        self.io.panel = Mock(side_effect=lambda: "F5" in self.io.keys)
+        with self.assertRaisesRegex(Uncertain, "仍打开"):
+            self.task.cycle()
+        self.assertEqual(self.io.keys, ["F10", "F5"])
 
     def testMonitorRestartsBattleWithoutSummoningAgain(self):
         self.role["actions"]["summon"]["enabled"] = True

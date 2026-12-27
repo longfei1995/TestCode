@@ -119,6 +119,10 @@ async function stop(id:string|null){
     notify('已请求停止')
   }catch(e){fail(e)}
 }
+async function exportLogs(){
+  const name=await api.exportLogs(tab.value==='click' ? 'click' : selected.value)
+  if(name) notify('日志已导出：'+name)
+}
 const failedPreview = ref(false)
 const expandedLogs = ref(false)
 async function inspect(failure=false){
@@ -187,8 +191,8 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
       <button class="add" :disabled="busy" @click="run(add)"><Plus/>添加角色</button>
       <div v-if="tab==='keys'" class="hint"><span class="flex items-center gap-2"><Monitor/>后台按键</span>
       按键仅发往绑定的窗口，切换到其他应用后仍会继续。请勿最小化目标窗口。同一窗口只能运行一个任务。</div>
-      <div v-else class="hint"><span class="flex items-center gap-2"><Monitor/>后台优先</span>
-      后台画面或操作无法确认时，助手会尝试切换到游戏前台。</div>
+      <div v-else class="hint"><span class="flex items-center gap-2"><Monitor/>前台鼠标点击</span>
+      回点需要点击时会切换到游戏前台，并重新定位后再点击。</div>
     </aside>
     <main>
       <template v-if="tab==='click' && clickDraft && applied">
@@ -288,7 +292,8 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
       </template>
       <section class="logs" :class="{expanded:expandedLogs}">
         <h2><ScrollText/>运行日志
-          <button v-if="state?.logs.length" class="ml-auto" :aria-expanded="expandedLogs" @click="expandedLogs=!expandedLogs">{{expandedLogs?'收起日志':'展开日志'}}</button>
+          <button v-if="state?.logs.length" class="ml-auto" :disabled="busy" @click="run(exportLogs)">导出日志</button>
+          <button v-if="state?.logs.length" :aria-expanded="expandedLogs" @click="expandedLogs=!expandedLogs">{{expandedLogs?'收起日志':'展开日志'}}</button>
           <button v-if="tab==='return' && state?.hasFailure" class="stop" :disabled="previewing" @click="inspect(true)"><Image/>查看失败画面</button>
         </h2>
         <div v-for="(line,i) in [...(state?.logs || [])].reverse()" :key="i" :class="{error:i===0 && state?.status==='paused'}"><time>{{line.time}}</time><span>{{line.text}}</span></div>

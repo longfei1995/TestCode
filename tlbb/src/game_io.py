@@ -1,6 +1,8 @@
 """限定到单个已绑定窗口的输入与可取消等待。"""
+import ctypes
 import time
 from contextlib import contextmanager
+from ctypes import wintypes
 
 import win32api
 import win32con
@@ -10,6 +12,31 @@ from keyboard_simulator import KeyboardSimulator
 from return_vision import ReturnVision, Uncertain
 from role_config import kDefaultFrameTimeout
 from window_capture import WindowCapture, WindowChanged
+
+
+class MouseInput(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                ("data", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("extraInfo", ctypes.c_size_t)]
+
+
+class InputPacket(ctypes.Structure):
+    # INPUT 的联合体中，MOUSEINPUT 是最大成员；保留原生指针对齐。
+    _fields_ = [("type", wintypes.DWORD), ("mouse", MouseInput)]
+
+
+def sendMouseButton(flags):
+    """返回 Windows 是否接受鼠标事件；接受不等于游戏处理。"""
+    send = ctypes.WinDLL("user32", use_last_error=True).SendInput
+    send.argtypes = [wintypes.UINT, ctypes.POINTER(InputPacket), ctypes.c_int]
+    send.restype = wintypes.UINT
+    packet = InputPacket(0, MouseInput(0, 0, 0, flags, 0, 0))
+    ctypes.set_last_error(0)
+    if send(1, ctypes.byref(packet), ctypes.sizeof(packet)) != 1:
+        error = ctypes.get_last_error()
+        action = "按下" if flags == win32con.MOUSEEVENTF_LEFTDOWN else "释放"
+        detail = f"（Windows 错误 {error}）" if error else ""
+        raise Uncertain(f"Windows 未接受前台鼠标{action}{detail}，请检查焦点与游戏、助手的运行权限")
 
 
 class Stopped(Exception):
@@ -54,7 +81,7 @@ class GameIO:
         self.wait()
         self.camera.bounds()
         if win32gui.GetForegroundWindow() != self.hwnd:
-            self.report("后台无法确认，尝试切至前台")
+            self.report("尝试激活游戏窗口以便前台操作")
             try:
                 win32gui.SetForegroundWindow(self.hwnd)
             except win32gui.error:
@@ -114,43 +141,36 @@ class GameIO:
             raise Uncertain("无法发送按键 " + key) from exc
 
     def click(self, point, double=False):
-        self.check()
+        if not self.foreground:
+            raise Uncertain("鼠标点击仅支持前台，请先激活游戏并重新采集画面")
+        age = self.check()
         x, y = point
         bounds = self.shot.bounds
         if not (0 <= x < bounds.width and 0 <= y < bounds.height):
             raise Uncertain("目标不在游戏客户区内")
-        if not self.foreground:
-            pos = win32api.MAKELONG(x, y)
-            events = [win32con.WM_LBUTTONDOWN]
-            if double:
-                events.append(win32con.WM_LBUTTONDBLCLK)
-            for event in events:
-                self.check()
-                win32api.PostMessage(self.hwnd, event, win32con.MK_LBUTTON, pos)
-                try:
-                    self.wait(0.06)
-                finally:
-                    win32api.PostMessage(self.hwnd, win32con.WM_LBUTTONUP, 0, pos)
-                self.wait(0.08)
-            return
         # 只点击已核实归属的目标，禁止先盲点标题栏。
         screen = (bounds.x+x, bounds.y+y)
         for _ in range(2 if double else 1):
             self.check()
             if win32gui.GetAncestor(win32gui.WindowFromPoint(screen), 2) != self.hwnd:
                 raise Uncertain("目标被其他窗口遮挡")
-            win32api.SetCursorPos(screen)
+            try:
+                win32api.SetCursorPos(screen)
+            except win32api.error as exc:
+                raise Uncertain(f"Windows 无法移动前台鼠标至 {screen}（SetCursorPos：{exc.winerror}），未发送点击") from exc
+            self.wait(0.06)
             self.check()
             if win32api.GetCursorPos() != screen:
                 raise Uncertain("鼠标已移动")
             if win32gui.GetAncestor(win32gui.WindowFromPoint(screen), 2) != self.hwnd:
                 raise Uncertain("目标被其他窗口遮挡")
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            sendMouseButton(win32con.MOUSEEVENTF_LEFTDOWN)
             try:
                 self.wait(0.055)
             finally:
-                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                sendMouseButton(win32con.MOUSEEVENTF_LEFTUP)
             self.wait(0.09)
+        self.report(f"Windows 已接受前台鼠标事件 · 客户区 {point} / 屏幕 {screen} · {self.shot.source} / DPI {bounds.dpi} · 画面 {age:.2f}s")
 
     def number(self, point, value):
         self.click(point)

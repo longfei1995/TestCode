@@ -140,8 +140,9 @@ class WindowCapture:
         if not self.started:
             try:
                 self._start()
-            except (ImportError, OSError, RuntimeError, ValueError) as exc:
-                self.reason = str(exc)
+            except Exception as exc:
+                # windows-capture 的原生启动错误也可能以普通 Exception 抛出。
+                self.reason = f"窗口捕获启动失败：{exc}"
                 self.control = None
         if self.control is not None:
             # 新建或缩放窗口时首帧可能只有标题栏，短暂等待下一帧。
