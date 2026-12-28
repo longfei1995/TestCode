@@ -9,6 +9,7 @@ import numpy as np
 
 from game_param import kMaps
 from mount_icon import StatusBar, kIconSize
+from task_control import checkStopped
 
 kLabels = {
     "地府": ("地府",), "雪原": ("银皑雪原", "银雪原", "雪原"), "苗人洞": ("苗人洞",),
@@ -82,12 +83,20 @@ class LocalOcr:
         self.lock = threading.Lock()
         self.model = None
 
-    def __call__(self, image, single=False):
-        with self.lock:
+    def __call__(self, image, single=False, stop=None):
+        checkStopped(stop)
+        while not self.lock.acquire(timeout=0.1):
+            checkStopped(stop)
+        try:
+            checkStopped(stop)
             if self.model is None:
                 from rapidocr_onnxruntime import RapidOCR
                 self.model = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+                checkStopped(stop)
             items, _ = self.model(image, use_cls=False, use_det=not single)
+        finally:
+            self.lock.release()
+        checkStopped(stop)
         return items or []
 
 

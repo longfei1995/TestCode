@@ -3,14 +3,16 @@ import ctypes
 import time
 from contextlib import contextmanager
 from ctypes import wintypes
+from functools import partial
 
 import win32api
 import win32con
 import win32gui
 
 from keyboard_simulator import KeyboardSimulator
-from return_vision import Observe, ReturnVision, Uncertain
+from return_vision import Observe, ReturnVision, Uncertain, kOcr
 from role_config import kDefaultFrameTimeout
+from task_control import Stopped, checkStopped
 from window_capture import WindowCapture, WindowChanged
 
 
@@ -25,22 +27,20 @@ class InputPacket(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("mouse", MouseInput)]
 
 
-def sendMouseButton(flags):
+def sendMouseButton(flags, stop=None):
     """返回 Windows 是否接受鼠标事件；接受不等于游戏处理。"""
     send = ctypes.WinDLL("user32", use_last_error=True).SendInput
     send.argtypes = [wintypes.UINT, ctypes.POINTER(InputPacket), ctypes.c_int]
     send.restype = wintypes.UINT
     packet = InputPacket(0, MouseInput(0, 0, 0, flags, 0, 0))
     ctypes.set_last_error(0)
+    if flags == win32con.MOUSEEVENTF_LEFTDOWN:
+        checkStopped(stop)
     if send(1, ctypes.byref(packet), ctypes.sizeof(packet)) != 1:
         error = ctypes.get_last_error()
         action = "按下" if flags == win32con.MOUSEEVENTF_LEFTDOWN else "释放"
         detail = f"（Windows 错误 {error}）" if error else ""
         raise Uncertain(f"Windows 未接受前台鼠标{action}{detail}，请检查焦点与游戏、助手的运行权限")
-
-
-class Stopped(Exception):
-    pass
 
 
 class FrameExpired(Observe):
@@ -57,7 +57,8 @@ class GameIO:
         self.stop = stop
         self.report = report
         self.mutex = mutex
-        self.camera = WindowCapture(hwnd, pid)
+        self.camera = WindowCapture(hwnd, pid, stop)
+        self.ocr = partial(kOcr, stop=stop)
         self.keyboard = KeyboardSimulator()
         self.shot = None
         self.view = None
@@ -87,6 +88,7 @@ class GameIO:
         self.camera.bounds()
         if win32gui.GetForegroundWindow() != self.hwnd:
             self.report("尝试激活游戏窗口以便前台操作")
+            checkStopped(self.stop)
             try:
                 win32gui.SetForegroundWindow(self.hwnd)
             except win32gui.error:
@@ -115,6 +117,13 @@ class GameIO:
             self.wait(0.25)
             return self.camera.take()
 
+    def _frontCapture(self):
+        # 学习坐骑等只读复核也可能请求前台，统一在可重入输入锁内切换并采集。
+        with self.exclusive():
+            self.activate()
+            self.foreground = True
+            return self.capture()
+
     def see(self, front=False, passive=False):
         self.wait()
         # 采集失败时不能把上一帧当作本次失败画面。
@@ -124,19 +133,13 @@ class GameIO:
             self.foreground = False
             self.shot = self.camera.take()
         else:
-            if front:
-                self.activate()
-                self.foreground = True
-            self.shot = self.capture()
+            self.shot = self._frontCapture() if front else self.capture()
             if self.shot is None:
-                with self.exclusive():
-                    self.activate()
-                    self.foreground = True
-                    self.shot = self.capture()
+                self.shot = self._frontCapture()
         if self.shot is None:
             raise Observe(f"{self.camera.reason or '窗口画面不可用'}，请还原窗口并检查遮挡")
         self.wait()
-        self.view = ReturnVision(self.shot.image, mountIcon=self.mountIcon)
+        self.view = ReturnVision(self.shot.image, ocr=self.ocr, mountIcon=self.mountIcon)
         return self.view
 
     def check(self):
@@ -150,6 +153,7 @@ class GameIO:
         if age > self.frameTimeout:
             self.view = None
             raise FrameExpired(f"识别画面已过期（已用 {age:.1f} 秒，时限 {self.frameTimeout} 秒），已取消本次输入")
+        checkStopped(self.stop)
         return age
 
     def key(self, key):
@@ -189,6 +193,7 @@ class GameIO:
             self.check()
             if win32gui.GetAncestor(win32gui.WindowFromPoint(screen), 2) != self.hwnd:
                 raise FocusLost("目标被其他窗口遮挡，请移开遮挡", lambda v: self.unobstructed(point))
+            checkStopped(self.stop)
             try:
                 win32api.SetCursorPos(screen)
             except win32api.error as exc:
@@ -199,7 +204,8 @@ class GameIO:
                 raise FocusLost("鼠标已移动，请保持游戏在前台", lambda v: self.unobstructed(point))
             if win32gui.GetAncestor(win32gui.WindowFromPoint(screen), 2) != self.hwnd:
                 raise FocusLost("目标被其他窗口遮挡，请移开遮挡", lambda v: self.unobstructed(point))
-            sendMouseButton(win32con.MOUSEEVENTF_LEFTDOWN)
+            checkStopped(self.stop)
+            sendMouseButton(win32con.MOUSEEVENTF_LEFTDOWN, self.stop)
             try:
                 self.wait(0.055)
             finally:

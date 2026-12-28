@@ -92,6 +92,7 @@ class InputTest(unittest.TestCase):
     def testPairingOnInterruptedHold(self):
         keyboard = KeyboardSimulator()
         stop = Mock()
+        stop.is_set.return_value = False
         stop.wait.side_effect = RuntimeError("中断")
         with patch("keyboard_simulator.win32api.PostMessage") as post:
             with self.assertRaises(RuntimeError):

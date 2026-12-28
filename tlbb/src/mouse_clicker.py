@@ -12,6 +12,7 @@ import yaml
 
 from game_param import getWebConfigDir
 from keyboard_simulator import KeyboardSimulator, repeatInput, validateInterval
+from task_control import waitForThreads
 
 
 kDefaultClick = dict(button="left", intervalMs=100, start="Ctrl+F11", stop="Ctrl+F12")
@@ -74,8 +75,13 @@ class ClickHotkeys:
 
     def start(self):
         if self.thread is None:
-            self.thread = threading.Thread(target=self._listen, name="连点热键", daemon=True)
-            self.thread.start()
+            thread = threading.Thread(target=self._listen, name="连点热键", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                self.error = f"连点热键线程启动失败：{exc}"
+                return
+            self.thread = thread
         self.ready.wait()
 
     def save(self, data):
@@ -94,9 +100,13 @@ class ClickHotkeys:
         return result.result()
 
     def close(self):
-        if self.thread and self.thread.is_alive():
-            win32api.PostThreadMessage(self.thread.native_id, win32con.WM_QUIT, 0, 0)
-            self.thread.join()
+        with self.commandLock:
+            if not self.thread or not self.thread.is_alive():
+                return
+            if not self.closed:
+                win32api.PostThreadMessage(self.thread.native_id, win32con.WM_QUIT, 0, 0)
+                self.closed = True
+        waitForThreads([self.thread])
 
     def _apply(self, config, persist):
         # 先保留原注册，新组合全部成功且写盘成功后再释放废弃热键。

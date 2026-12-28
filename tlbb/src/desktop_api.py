@@ -8,6 +8,7 @@ from mount_icon import decodeIcon
 from vision_preview import previewShot
 from role_config import RoleStore, kKeys, newRole, validateRole
 from task_manager import TaskManager
+from task_control import Stopped, checkStopped
 from window_capture import WindowCapture, listWindows
 
 
@@ -25,7 +26,7 @@ class DesktopApi:
             raise ValueError("窗口已变化，请刷新窗口列表并重新选择")
 
     def load(self):
-        with self._lock, self._tasks.lock:
+        with self._lock:
             if self._enableHotkeys:
                 self._hotkeys.start()
             return {"roles": list(self._store.roles.values()), "keys": kKeys, "windows": listWindows(),
@@ -35,16 +36,18 @@ class DesktopApi:
         return listWindows()
 
     def create(self):
-        with self._lock, self._tasks.lock:
+        with self._lock:
             return self._store.save(newRole(f"角色 {len(self._store.roles)+1}"))
 
     def remove(self, roleId):
-        with self._lock, self._tasks.lock:
-            if roleId in self._tasks.workers:
-                raise ValueError("请先停止该角色")
+        with self._lock:
+            with self._tasks.lock:
+                if roleId in self._tasks.workers:
+                    raise ValueError("请先停止该角色")
             self._store.remove(roleId)
-            self._tasks.states.pop(roleId, None)
-            self._tasks.failures.pop(roleId, None)
+            with self._tasks.lock:
+                self._tasks.states.pop(roleId, None)
+                self._tasks.failures.pop(roleId, None)
 
     def _roleData(self, data):
         # 图标只允许学习线程写入。旧页面的保存请求不能覆盖或伪造学习结果。
@@ -55,15 +58,17 @@ class DesktopApi:
         role["mountIcon"] = stored["mountIcon"]
         return role
 
-    def _saveIcon(self, roleId, icon):
-        # TaskManager 已持有任务锁。关闭窗口时主线程可能正等待本线程，不再获取界面锁。
-        self._store.save(dict(self._store.roles[roleId], mountIcon=icon))
+    def _saveIcon(self, roleId, icon, stop):
+        with self._lock:
+            checkStopped(stop)
+            self._store.save(dict(self._store.roles[roleId], mountIcon=icon), stop)
 
     def save(self, data):
-        with self._lock, self._tasks.lock:
+        with self._lock:
             role = self._roleData(data)
-            if role["id"] in self._tasks.workers:
-                raise ValueError("请先停止该角色再保存配置")
+            with self._tasks.lock:
+                if role["id"] in self._tasks.workers:
+                    raise ValueError("请先停止该角色再保存配置")
             return self._store.save(role)
 
     def start(self, data, hwnd, pid):
@@ -76,23 +81,22 @@ class DesktopApi:
         return self._startRole(data, hwnd, pid, "keys")
 
     def _startRole(self, data, hwnd, pid, kind):
-        # 互斥检查、保存和启动之间不能插入其他角色操作或连点热键。
-        with self._lock, self._tasks.lock:
+        with self._lock:
             role = self._roleData(data)
             if kind == "keys" and not role["autoKey"]["sequence"]:
                 raise ValueError("请输入按键序列")
-            self._binding(hwnd, pid)
-            self._tasks.checkStart(kind, role["id"], hwnd)
-            if kind == "return" and not role["mountIcon"]:
-                raise ValueError("请先学习该角色的坐骑图标，再开始回点")
-            self._store.save(role)
-            if kind == "learn":
-                self._tasks.learnMount(role, hwnd, pid, self._saveIcon)
-            elif kind == "keys":
-                self._tasks.startAutoKey(role, hwnd, pid)
-            else:
-                self._tasks.start(role, hwnd, pid)
-            return self.status()
+
+            def prepare(stop):
+                self._binding(hwnd, pid)
+                if kind == "return" and not role["mountIcon"]:
+                    raise ValueError("请先学习该角色的坐骑图标，再开始回点")
+                try:
+                    checkStopped(stop)
+                    self._store.save(role, stop)
+                except Stopped as exc:
+                    raise ValueError("启动已取消") from exc
+
+            return self._tasks.startPrepared(kind, role, hwnd, pid, prepare, self._saveIcon)
 
     def saveClickConfig(self, data):
         with self._lock:
@@ -131,7 +135,7 @@ class DesktopApi:
         return path.name
 
     def preview(self, roleId, hwnd, pid):
-        with self._tasks.lock:
+        with self._lock:
             if roleId not in self._store.roles:
                 raise ValueError("角色已被删除")
             icon = self._store.roles[roleId]["mountIcon"]
@@ -153,7 +157,8 @@ class DesktopApi:
             return result
 
     def _close(self):
+        # 学习线程保存图标也需要配置锁，等待线程退出时不能持有它。
+        self._tasks.shutdown()
         with self._lock:
             self._enableHotkeys = False
-            self._tasks.shutdown()
             self._hotkeys.close()

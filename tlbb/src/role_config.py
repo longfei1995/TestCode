@@ -8,6 +8,7 @@ import yaml
 from auto_key import validateAutoKey
 from game_param import getWebConfigDir, kMaps
 from mount_icon import decodeIcon
+from task_control import Stopped, checkStopped
 
 kActions = ("dismount", "summon")
 kKeys = [f"F{i}" for i in range(1, 13)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
@@ -90,9 +91,9 @@ class RoleStore:
             role = newRole()
             self.roles[role["id"]] = role
 
-    def save(self, data):
+    def save(self, data, stop=None):
         role = validateRole(data)
-        self.write({**self.roles, role["id"]: role})
+        self.write({**self.roles, role["id"]: role}, stop)
         return role
 
     def remove(self, roleId):
@@ -100,10 +101,15 @@ class RoleStore:
             raise ValueError("至少保留一个角色")
         self.write({key: row for key, row in self.roles.items() if key != roleId})
 
-    def write(self, rows):
+    def write(self, rows, stop=None):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix(".tmp")
-        temp.write_text(yaml.safe_dump(list(rows.values()), allow_unicode=True, sort_keys=False),
-                        encoding="utf-8")
-        os.replace(temp, self.path)
+        try:
+            temp.write_text(yaml.safe_dump(list(rows.values()), allow_unicode=True, sort_keys=False),
+                            encoding="utf-8")
+            checkStopped(stop)
+            os.replace(temp, self.path)
+        except Stopped:
+            temp.unlink(missing_ok=True)
+            raise
         self.roles = rows

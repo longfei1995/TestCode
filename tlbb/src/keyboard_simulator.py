@@ -2,6 +2,8 @@ import win32api
 import win32con
 import time
 
+from task_control import checkStopped
+
 
 def validateInterval(value):
     if type(value) is not int or not 10 <= value <= 60000:
@@ -74,6 +76,7 @@ class KeyboardSimulator:
         if key in ("LEFT", "RIGHT", "UP", "DOWN", "INSERT", "DELETE", "HOME", "END",
                    "PAGEUP", "PAGEDOWN", "DIVIDE"):
             flags |= 1 << 24
+        checkStopped(stop)
         win32api.PostMessage(hwnd, win32con.WM_KEYDOWN, vk, flags)
         try:
             stop.wait(hold)
@@ -83,6 +86,7 @@ class KeyboardSimulator:
     def clickCurrent(self, button, stop, hold):
         """使用系统当前光标位置，绝不调用 SetCursorPos。"""
         down, up = self._getMouseEventFlags(button)
+        checkStopped(stop)
         win32api.mouse_event(down, 0, 0, 0, 0)
         try:
             stop.wait(hold)

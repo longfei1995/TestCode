@@ -5,11 +5,12 @@ from copy import deepcopy
 from datetime import datetime
 
 from auto_key import runAutoKey
-from game_io import GameIO, Stopped
+from game_io import GameIO
 from mouse_clicker import runClick
 from mount_learning import MountLearning
 from return_task import ReturnTask
 from return_vision import Uncertain
+from task_control import Stopped, checkStopped, waitForThreads
 from vision_preview import failurePreview
 
 
@@ -20,6 +21,7 @@ class TaskManager:
         self.inputLock = threading.RLock()
         self.lock = threading.RLock()
         self.workers = {}
+        self.pending = {}
         self.states = {}
         self.failures = {}
         self.closing = False
@@ -52,10 +54,39 @@ class TaskManager:
                 raise ValueError("助手正在关闭")
             if kind in ("return", "learn") and "click" in self.workers:
                 raise ValueError("请先停止鼠标连点，再启动回点或学习坐骑")
-            if kind == "click" and any(self.states[k]["kind"] in ("return", "learn") for k in self.workers):
+            if kind == "click" and (
+                    any(self.states[k]["kind"] in ("return", "learn") for k in self.workers)
+                    or any(item[0] in ("return", "learn") for item in self.pending.values())):
                 raise ValueError("请先停止回点和坐骑学习，再启动连点")
-            if roleId in self.workers or any(w[0] == hwnd for w in self.workers.values()):
+            if (roleId in self.workers or any(w[0] == hwnd for w in self.workers.values())
+                    or roleId in self.pending or any(item[1] == hwnd for item in self.pending.values())):
                 raise ValueError("该角色或窗口已有运行中的任务")
+
+    def startPrepared(self, kind, role, hwnd, pid, prepare, saveIcon):
+        # 窗口枚举和写盘期间只保留互斥占位。停止请求也能取消尚未创建线程的任务。
+        roleId = role["id"]
+        stop = threading.Event()
+        with self.lock:
+            self.checkStart(kind, roleId, hwnd)
+            self.pending[roleId] = (kind, hwnd, stop)
+        try:
+            prepare(stop)
+        except BaseException:
+            with self.lock:
+                self.pending.pop(roleId)
+            raise
+        with self.lock:
+            # 移除占位和登记线程必须在同一个临界区内完成。
+            self.pending.pop(roleId)
+            if stop.is_set():
+                raise ValueError("启动已取消")
+            if kind == "learn":
+                self.learnMount(role, hwnd, pid, saveIcon)
+            elif kind == "keys":
+                self.startAutoKey(role, hwnd, pid)
+            else:
+                self.start(role, hwnd, pid)
+            return self.snapshot()
 
     def _start(self, kind, roleId, data, hwnd, pid, description, saveIcon=None):
         with self.lock:
@@ -96,10 +127,9 @@ class TaskManager:
                         io.wait(delay)
                         if kind == "learn":
                             icon = MountLearning(config, io).run()
+                            checkStopped(stop)
+                            saveIcon(roleId, icon, stop)
                             with self.lock:
-                                if stop.is_set():
-                                    raise Stopped()
-                                saveIcon(roleId, icon)
                                 state["mountIcon"] = icon
                                 reason = "坐骑图标已学习并保存，可以开始回点"
                         else:
@@ -145,6 +175,9 @@ class TaskManager:
 
     def stop(self, roleId=None):
         with self.lock:
+            for key, (_, _, flag) in self.pending.items():
+                if roleId is None or key == roleId:
+                    flag.set()
             for key, (_, flag, _) in self.workers.items():
                 if roleId is None or key == roleId:
                     self.states[key]["status"] = "stopping"
@@ -155,7 +188,6 @@ class TaskManager:
             self.closing = True
             self.stop()
             threads = [w[2] for w in self.workers.values()]
-        for thread in threads:
-            thread.join()
+        waitForThreads(threads)
         with self.lock:
             self.failures.clear()

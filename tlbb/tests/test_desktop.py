@@ -76,12 +76,16 @@ class WindowTest(unittest.TestCase):
             frame = Mock(timespan=1)
             pixels = np.zeros((720, 1280, 3), np.uint8)
             def copyPixels():
+                clock.return_value = 13.0
                 camera.request = second
                 return pixels
             frame.frame_buffer = Mock()
             frame.frame_buffer.__getitem__ = Mock(return_value=Mock(copy=copyPixels))
-            callbacks["on_frame_arrived"](frame, None)
-            self.assertIs(first.result(timeout=1), pixels)
+            with patch("window_capture.time.monotonic", return_value=12.0) as clock:
+                callbacks["on_frame_arrived"](frame, None)
+            image, stamp = first.result(timeout=1)
+            self.assertIs(image, pixels)
+            self.assertEqual(stamp, 12.0)
             self.assertFalse(second.done())
             callbacks["on_closed"]()
             self.assertIsNone(second.result(timeout=1))
