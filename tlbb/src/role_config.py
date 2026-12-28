@@ -7,6 +7,7 @@ import yaml
 
 from auto_key import validateAutoKey
 from game_param import getWebConfigDir, kMaps
+from mount_icon import decodeIcon
 
 kActions = ("dismount", "summon")
 kKeys = [f"F{i}" for i in range(1, 13)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
@@ -18,7 +19,7 @@ def newRole(name="角色 1"):
     return {
         "id": uuid.uuid4().hex, "name": name, "scene": "雪原",
         "x": 107, "y": 109, "interval": 20, "frameTimeout": kDefaultFrameTimeout, "revive": False,
-        "autoKey": kDefaultAutoKey.copy(),
+        "autoKey": kDefaultAutoKey.copy(), "mountIcon": None,
         "actions": {
             "dismount": {"key": "F10"},
             "summon": {"enabled": False, "key": "F5"},
@@ -51,6 +52,9 @@ def validateRole(data):
         raise ValueError("识别时限必须是 1 到 60 之间的整数（秒）")
     role["frameTimeout"] = timeout
     role["autoKey"] = validateAutoKey(data.get("autoKey", kDefaultAutoKey))
+    role["mountIcon"] = data.get("mountIcon")
+    if role["mountIcon"] is not None:
+        decodeIcon(role["mountIcon"])
     role["actions"] = {}
     actions = data.get("actions")
     if not isinstance(actions, dict):

@@ -19,6 +19,7 @@ export interface Role {
   interval: number
   frameTimeout: number
   revive: boolean
+  mountIcon: string | null
   autoKey: {sequence: string, intervalMs: number}
   actions: ArrivalActions
 }
@@ -32,7 +33,8 @@ export interface GameWindow {
 export type Status = 'idle' | 'running' | 'stopping' | 'paused'
 export type ReturnPhase = 'returning' | 'monitoring' | 'reviving' | 'waitingRevive' | 'retrying'
 export type States = Record<string, {
-  kind: TaskKind
+  kind: TaskKind | 'learn'
+  mountIcon?: string
   status: Status
   step: string
   phase?: ReturnPhase
@@ -55,11 +57,12 @@ export interface Bridge {
   status(): Promise<States>
   exportLogs(id: string): Promise<string>
   start(role: Role, hwnd: number, pid: number): Promise<States>
+  learnMount(role: Role, hwnd: number, pid: number): Promise<States>
   startAutoKey(role: Role, hwnd: number, pid: number): Promise<States>
   saveClickConfig(config: ClickConfig): Promise<ClickConfig>
   stopClick(): Promise<States>
   stop(id: string|null): Promise<States>
-  preview(hwnd: number, pid: number): Promise<Preview>
+  preview(roleId: string, hwnd: number, pid: number): Promise<Preview>
   failure(id: string): Promise<Preview>
 }
 declare global { interface Window {pywebview?: {api: Bridge}} }

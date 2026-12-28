@@ -7,16 +7,18 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from return_vision import ReturnVision, Uncertain
+from mount_icon import decodeIcon
 
 
-def recognize(path, mountOnly=False):
+def recognize(path, mountOnly=False, mountIcon=None):
     image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError("无法解码图片")
-    view = ReturnVision(image)
+    view = ReturnVision(image, mountIcon=mountIcon)
     mount = {True: "骑乘", False: "步行", None: "未确认"}[view.mountState()]
     result = dict(坐骑=mount, 坐骑依据=view.mountReason, 尺寸=list(image.shape[1::-1]))
     if bar := view.statusBar():
@@ -64,7 +66,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("images", nargs="+", type=Path, help="完整游戏客户区截图或者截图目录")
     parser.add_argument("--mount-only", action="store_true", help="只检查骑乘状态和判断依据")
+    parser.add_argument("--roles", type=Path, help="只读的角色档案文件，需同时指定 --role-id")
+    parser.add_argument("--role-id", help="从指定档案中读取该角色已学习的图标")
     args = parser.parse_args()
+    icon = None
+    if args.roles or args.role_id:
+        if not args.roles or not args.role_id:
+            parser.error("--roles 和 --role-id 需要一起使用")
+        rows = yaml.safe_load(args.roles.read_text(encoding="utf-8"))
+        icons = [r.get("mountIcon") for r in rows if r["id"] == args.role_id]
+        if len(icons) != 1 or not icons[0]:
+            parser.error("未找到唯一的已学习角色")
+        icon = decodeIcon(icons[0])
     failed = False
     for item in args.images:
         paths = [item]
@@ -76,7 +89,7 @@ def main():
         for path in paths:
             start = time.monotonic()
             try:
-                result = recognize(path, args.mount_only)
+                result = recognize(path, args.mount_only, icon)
             except (OSError, ValueError, Uncertain, cv2.error) as exc:
                 result = {"错误": str(exc)}
                 failed = True

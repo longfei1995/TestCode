@@ -18,6 +18,7 @@ from keyboard_simulator import KeyboardSimulator, repeatInput
 from mouse_clicker import ClickHotkeys, kDefaultClick, runClick, validateClick
 from role_config import RoleStore, newRole
 from task_manager import TaskManager
+from mount_samples import learnedRole
 
 
 class ConfigTest(unittest.TestCase):
@@ -242,7 +243,7 @@ class TaskTest(unittest.TestCase):
                 api._close()
 
     def testConflictsAndDifferentWindows(self):
-        role, other = newRole(), newRole()
+        role, other = learnedRole(), newRole()
         for item in (role, other):
             item["autoKey"]["sequence"] = "Q"
         with patch("task_manager.runAutoKey", side_effect=lambda c, h, p, s, cb: s.wait(5)), \

@@ -4,6 +4,7 @@ from pathlib import Path
 from threading import Lock
 
 from mouse_clicker import ClickHotkeys
+from mount_icon import decodeIcon
 from vision_preview import previewShot
 from role_config import RoleStore, kKeys, newRole, validateRole
 from task_manager import TaskManager
@@ -24,7 +25,7 @@ class DesktopApi:
             raise ValueError("窗口已变化，请刷新窗口列表并重新选择")
 
     def load(self):
-        with self._lock:
+        with self._lock, self._tasks.lock:
             if self._enableHotkeys:
                 self._hotkeys.start()
             return {"roles": list(self._store.roles.values()), "keys": kKeys, "windows": listWindows(),
@@ -34,7 +35,7 @@ class DesktopApi:
         return listWindows()
 
     def create(self):
-        with self._lock:
+        with self._lock, self._tasks.lock:
             return self._store.save(newRole(f"角色 {len(self._store.roles)+1}"))
 
     def remove(self, roleId):
@@ -45,32 +46,52 @@ class DesktopApi:
             self._tasks.states.pop(roleId, None)
             self._tasks.failures.pop(roleId, None)
 
+    def _roleData(self, data):
+        # 图标只允许学习线程写入。旧页面的保存请求不能覆盖或伪造学习结果。
+        role = validateRole(data)
+        stored = self._store.roles.get(role["id"])
+        if stored is None:
+            raise ValueError("角色已被删除")
+        role["mountIcon"] = stored["mountIcon"]
+        return role
+
+    def _saveIcon(self, roleId, icon):
+        # TaskManager 已持有任务锁。关闭窗口时主线程可能正等待本线程，不再获取界面锁。
+        self._store.save(dict(self._store.roles[roleId], mountIcon=icon))
+
     def save(self, data):
         with self._lock, self._tasks.lock:
-            role = validateRole(data)
-            if role["id"] not in self._store.roles or role["id"] in self._tasks.workers:
+            role = self._roleData(data)
+            if role["id"] in self._tasks.workers:
                 raise ValueError("请先停止该角色再保存配置")
             return self._store.save(role)
 
     def start(self, data, hwnd, pid):
         return self._startRole(data, hwnd, pid, "return")
 
+    def learnMount(self, data, hwnd, pid):
+        return self._startRole(data, hwnd, pid, "learn")
+
     def startAutoKey(self, data, hwnd, pid):
         return self._startRole(data, hwnd, pid, "keys")
 
     def _startRole(self, data, hwnd, pid, kind):
-        role = validateRole(data)
-        if kind == "keys" and not role["autoKey"]["sequence"]:
-            raise ValueError("请输入按键序列")
         # 互斥检查、保存和启动之间不能插入其他角色操作或连点热键。
         with self._lock, self._tasks.lock:
+            role = self._roleData(data)
+            if kind == "keys" and not role["autoKey"]["sequence"]:
+                raise ValueError("请输入按键序列")
             self._binding(hwnd, pid)
-            if role["id"] not in self._store.roles:
-                raise ValueError("角色已被删除")
             self._tasks.checkStart(kind, role["id"], hwnd)
+            if kind == "return" and not role["mountIcon"]:
+                raise ValueError("请先学习该角色的坐骑图标，再开始回点")
             self._store.save(role)
-            startTask = self._tasks.startAutoKey if kind == "keys" else self._tasks.start
-            startTask(role, hwnd, pid)
+            if kind == "learn":
+                self._tasks.learnMount(role, hwnd, pid, self._saveIcon)
+            elif kind == "keys":
+                self._tasks.startAutoKey(role, hwnd, pid)
+            else:
+                self._tasks.start(role, hwnd, pid)
             return self.status()
 
     def saveClickConfig(self, data):
@@ -109,7 +130,11 @@ class DesktopApi:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
         return path.name
 
-    def preview(self, hwnd, pid):
+    def preview(self, roleId, hwnd, pid):
+        with self._tasks.lock:
+            if roleId not in self._store.roles:
+                raise ValueError("角色已被删除")
+            icon = self._store.roles[roleId]["mountIcon"]
         self._binding(hwnd, pid)
         camera = WindowCapture(hwnd, pid)
         try:
@@ -118,7 +143,7 @@ class DesktopApi:
                 raise ValueError(f"{camera.reason or '暂无有效画面'}，请手动将游戏窗口置于前台后重试")
         finally:
             camera.close()
-        return previewShot(shot)
+        return previewShot(shot, decodeIcon(icon) if icon else None)
 
     def failure(self, roleId):
         with self._tasks.lock:

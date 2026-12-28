@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from datetime import datetime
 
 from game_io import FrameExpired
+from mount_icon import decodeIcon
 from return_vision import Uncertain
 
 kStallSeconds = 12
@@ -31,6 +32,9 @@ class ReturnTask:
         self.role = role
         self.io = io
         self.io.frameTimeout = role["frameTimeout"]
+        if not role.get("mountIcon"):
+            raise ValueError("请先学习该角色的坐骑图标，再开始回点")
+        self.io.mountIcon = decodeIcon(role["mountIcon"])
         self.scene = role["scene"]
         self.target = (role["x"], role["y"])
         self.inTrip = False
@@ -316,79 +320,10 @@ class ReturnTask:
             io.report(f"已核对目标 {self.target}，已前台点击“移动” {panel.move.point()}，等待坐标变化")
             return True
 
-    def waitMountChange(self, baseline, position):
-        """切换后等待读条。连续两帧确认同一个增减结果，状态不明时不再发键。"""
-        io = self.io
-        previous = None
-        for _ in range(10):
-            io.wait(0.85)
-            view = self.see()
-            if view.position() != position:
-                raise Uncertain("验证上下马时位置变化或无法确认，已停止切换")
-            state = view.mountState()
-            bar = view.statusBar()
-            index = baseline.changedSlot(bar)
-            if index is None:
-                if bar and not baseline.sameIcons(bar):
-                    raise Uncertain("状态栏同时发生其他变化，无法确认上下马，未继续按键")
-                previous = None
-                continue
-            mounted = len(bar.tiles) > len(baseline.tiles)
-            if state is not None and state != mounted:
-                raise Uncertain("状态栏增减与骑乘识别结果冲突，已停止切换")
-            if bar.sameIcons(previous):
-                io.report(f"状态图标 {len(baseline.tiles)} → {len(bar.tiles)}，"
-                          f"第 {index+1} 格{'新增' if mounted else '移除'}，已连续确认{'骑乘' if mounted else '步行'}")
-                return mounted, bar, index
-            previous = bar
-        raise Uncertain("上下马后未确认状态图标稳定增减，可能读条被打断，未继续按键")
-
-    def probeMount(self, before, wanted, key):
-        """仅在有切换需求且静态判断不明时试按一次。若方向相反，复核后切回。"""
-        io = self.io
-        position = before.position()
-        initial = before.statusBar()
-        self.riding = None
-        if not initial or position[1] is None:
-            io.report("坐标或状态栏不完整，跳过上下马验证")
-            return False
-        io.wait(0.4)
-        with io.exclusive():
-            view = self.see(front=io.foreground, beforeInput=True)
-            if (view.position() != position or view.mountState() is not None or view.travelBlocked()
-                    or not initial.sameIcons(view.statusBar())):
-                io.report("位置、骑乘或状态栏未能稳定复核，取消试按")
-                return False
-            io.key(key)
-            io.report(f"骑乘未确认，已试按 {key}，比较本角色的 {len(initial.tiles)} 个状态图标")
-        mounted, changed, index = self.waitMountChange(initial, position)
-        if mounted != wanted:
-            io.wait(0.3)
-            with io.exclusive():
-                view = self.see(front=io.foreground, beforeInput=True)
-                if view.position() != position or view.travelBlocked():
-                    raise Uncertain("切回目标骑乘状态前画面发生变化，已取消按键")
-                current = view.mountState()
-                bar = view.statusBar()
-                if initial.sameIcons(bar) and current != mounted:
-                    io.report("状态栏已自行恢复，跳过切回按键，继续复核")
-                elif changed.sameIcons(bar) and current != wanted:
-                    # 避免识别期间自然落马后又上马。移除末格时检查最后一个仍可见的图标。
-                    slot = changed.boxes[min(index, len(changed.boxes)-1)]
-                    if not io.unchanged(slot):
-                        raise Uncertain("状态图标已变化，取消切回按键")
-                    io.key(key)
-                    io.report(f"试按结果与目标相反，已发送 {key} 切回{'骑乘' if wanted else '步行'}")
-                else:
-                    raise Uncertain("切回前骑乘状态或图标发生变化，已取消按键")
-            mounted, restored, _ = self.waitMountChange(changed, position)
-            if mounted != wanted or not initial.sameIcons(restored):
-                raise Uncertain("未恢复到试按前的状态栏，已停止切换")
-        self.riding = mounted
-        return True
-
     def changeMount(self, wanted, scene, xy=None):
-        """能直接辨认时优先复核当前状态，无法辨认时用同一角色按键前后的图标变化验证。"""
+        """切换前后均须连续确认本角色的图标，不确定时不发送切换键。"""
+        if not scene or scene == "地府":
+            return False
         io = self.io
         action = "上马" if wanted else "下马"
         key = self.role["actions"]["dismount"]["key"]
@@ -407,8 +342,6 @@ class ReturnTask:
                 if state is not None:
                     break
             else:
-                if not attempt and before.mountProfile and (before.missingMountName or "坐骑状态" not in before.hits):
-                    return self.probeMount(before, wanted, key)
                 reason = getattr(before, "mountReason", "") or "坐骑状态未确认"
                 io.report(f"{reason}，跳过{action}键")
                 self.riding = None
@@ -433,20 +366,10 @@ class ReturnTask:
                 if view.travelBlocked():
                     io.report(f"{blockReason(view)}，暂不{action}")
                     return False
-                if not wanted and (before.missingMountName or view.missingMountName):
-                    # 被围攻时可能在识别期间自然落马。发键前再看图标内部，避免反向上马。
-                    icon = view.stableMountIcon(before)
-                    if not icon or not io.unchanged(icon):
-                        self.riding = None
-                        io.report("头顶名称被遮挡，坐骑图标未能稳定复核，取消下马键")
-                        return False
-                    io.report("头顶名称被遮挡，已连续确认状态栏坐骑图标")
                 io.key(key)
                 io.report(f"{action} · 已发送 {key} · 第 {attempt+1} 次，等待连续两帧确认")
             # 读条时其余角色仍能操作。状态不明时不能靠重复切换试探。
             previous = None
-            previousBar = None
-            baseline = view.statusBar() if view.mountProfile else None
             checks = 8 if wanted else 4
             for i in range(checks+1):
                 if i == checks and previous != wanted:
@@ -454,20 +377,6 @@ class ReturnTask:
                 io.wait(1)
                 check = self.see()
                 current = check.mountState()
-                bar = None
-                if (not wanted and current is None and view.mountRow
-                        and check.position() == (scene, xy) and check.confirmsDismount(view)):
-                    current = False
-                    io.report("坐骑图标已消失，左侧图标未动、右侧图标已补位")
-                elif current is None and baseline and check.position() == (here, pos):
-                    # 发键前人物名清晰、发键后被挡住时，也可从状态栏验证本次切换。
-                    bar = check.statusBar()
-                    if (baseline.changedSlot(bar) is not None
-                            and (len(bar.tiles) > len(baseline.tiles)) == wanted):
-                        current = wanted
-                        if previousBar and not previousBar.sameIcons(bar):
-                            previous = None
-                previousBar = bar
                 if current == wanted and previous == wanted:
                     here, pos = check.position()
                     if here != scene or (xy is not None and pos != xy):
@@ -550,7 +459,7 @@ class ReturnTask:
                 io.report(f"连续两帧确认到达{location}")
                 return
 
-            mount = None if mengpo else view.mountState()
+            mount = None if mengpo or scene == "地府" else view.mountState()
             if mount is not None and mount == previousMount and mount != self.riding:
                 if self.riding is True and not mount:
                     io.report("检测到途中落马，继续监测步行进度")
@@ -627,7 +536,6 @@ class ReturnTask:
                 view = self.see(front=True, beforeInput=True)
                 if view.position() != (self.scene, self.target):
                     raise Uncertain("开战前无法确认目标位置，已暂停")
-                # 召宠或技能窗口可能遮住人物名，只有明确重新骑乘才中止。
                 if view.mountState() is True:
                     raise Uncertain("开战前检测到重新骑乘，已暂停")
                 if view.panel():

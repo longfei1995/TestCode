@@ -60,6 +60,9 @@ h2 svg {height:18px;width:18px;color:var(--jade)}
 .fields input,.fields select {display:block;width:100%;margin-top:4px;color:#193738;font-size:14px}
 .line {display:flex;align-items:center;justify-content:space-between;gap:7px;min-height:45px}
 .action {border-bottom:1px solid #eaf0ed;min-height:57px}
+.mount {min-height:54px;flex-wrap:wrap;font-size:13px}
+.mount img {width:28px;height:28px;border-radius:5px;border:1px solid #bba062}
+.mount button {height:31px;padding-inline:9px;font-size:13px}
 .short {width:85px;height:32px;padding:0 9px}
 input[type=checkbox] {appearance:none;width:34px;height:20px;padding:3px;margin:0;border:0;background:#afc0bc;border-radius:20px;display:flex;align-items:center;flex-shrink:0;cursor:pointer}
 input[type=checkbox]:before {content:"";border-radius:50%;background:white;width:14px;height:14px;box-shadow:0 1px 2px #28484326;transition:transform .16s}

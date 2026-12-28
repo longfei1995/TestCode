@@ -57,6 +57,7 @@ class GameIO:
         self.keyboard = KeyboardSimulator()
         self.shot = None
         self.view = None
+        self.mountIcon = None
         self.foreground = False
         self.frameTimeout = kDefaultFrameTimeout
 
@@ -114,7 +115,7 @@ class GameIO:
             if self.shot is None:
                 raise Uncertain(f"{self.camera.reason or '窗口画面不可用'}，请还原窗口并检查遮挡")
         self.wait()
-        self.view = ReturnVision(self.shot.image)
+        self.view = ReturnVision(self.shot.image, mountIcon=self.mountIcon)
         return self.view
 
     def check(self):

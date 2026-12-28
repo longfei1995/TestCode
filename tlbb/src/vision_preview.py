@@ -15,7 +15,7 @@ def render(view, failure=False):
         cv2.rectangle(image, box.point(0, 0), box.point(1, 1), color, 1)
     for name, box in view.hits.items():
         cv2.rectangle(image, box.point(0, 0), box.point(1, 1), (98, 244, 92), 2)
-        if name not in ("地图", "坐标", "对话标题", "人物名", "坐骑状态", "技能标题", "战斗提示", "系统选项"):
+        if name not in ("地图", "坐标", "对话标题", "坐骑状态", "技能标题", "战斗提示", "系统选项"):
             cv2.circle(image, box.point(), 3, red, -1)
     if failure and view.focus:
         box = view.focus
@@ -38,12 +38,18 @@ def encodePreview(image, text, detail):
                 text=text, detail=detail)
 
 
-def previewShot(shot):
-    view = ReturnVision(shot.image)
+def previewShot(shot, mountIcon=None):
+    view = ReturnVision(shot.image, mountIcon=mountIcon)
     scene, pos = view.position()
-    mount = {True: "骑乘", False: "步行", None: "坐骑未确认"}[view.mountState()]
-    if bar := view.statusBar():
-        mount += f" · {len(bar.tiles)} 个状态图标"
+    if scene == "地府":
+        mount = "地府不可骑乘"
+        view.mountReason = "地府跳过坐骑识别"
+    else:
+        mount = {True: "骑乘", False: "步行", None: "坐骑未确认"}[view.mountState()]
+        if mountIcon is None:
+            mount = "坐骑未学习"
+        if bar := view.statusBar():
+            mount += f" · {len(bar.tiles)} 个状态图标"
     battle = view.battleState()
     text = f"{view.mapName or '地图未确认'} · {pos or '坐标未确认'} · {mount} · 自动战斗{battle}"
     try:

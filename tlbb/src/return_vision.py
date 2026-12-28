@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from game_param import kMaps
+from mount_icon import StatusBar, kIconSize
 
 kLabels = {
     "地府": ("地府",), "雪原": ("银皑雪原", "银雪原", "雪原"), "苗人洞": ("苗人洞",),
@@ -38,20 +39,6 @@ kBattleOff = re.compile(
     r"(?:自动战斗(?:已(?:经)?(?:关闭|结束|停止)|未开启)|"
     r"(?:您|你)?已(?:经)?(?:关闭|结束|停止|退出)了?自动战斗(?:状态|模式)?)")
 
-# 状态栏图标去边后分成 4×4 格，每格只记录平均 RGB 的高四位。
-# 顺序为黑马、鹿、仙鹤、火焰马。仅作正向证据，未收录的坐骑不能据此判为步行。
-kMountColors = np.array([
-    [0x145, 0x257, 0x233, 0x234, 0x269, 0x556, 0x323, 0x212,
-     0x568, 0x545, 0x423, 0x323, 0x223, 0x368, 0x38b, 0x234],
-    [0x100, 0x643, 0x643, 0x432, 0x000, 0x974, 0x642, 0x742,
-     0x432, 0xb85, 0x864, 0x332, 0x643, 0x752, 0x962, 0xb83],
-    [0x000, 0x000, 0x222, 0xeee, 0x000, 0x521, 0x333, 0x232,
-     0x000, 0x421, 0x000, 0x000, 0x542, 0x000, 0x000, 0x000],
-    [0xda4, 0x752, 0x321, 0x753, 0xb63, 0x943, 0x532, 0x211,
-     0xa63, 0x932, 0x621, 0x111, 0xb31, 0xc62, 0xa41, 0x511],
-])
-kMountBgr = (((kMountColors[:, :, None] >> [0, 4, 8]) & 15) * 16 + 8).astype(np.float32)
-
 
 @dataclass(frozen=True)
 class Box:
@@ -66,40 +53,6 @@ class Box:
 
 class Uncertain(RuntimeError):
     """缺少依据时中止当前角色，避免在错位窗口继续操作。"""
-
-
-@dataclass
-class StatusBar:
-    """按从左至右、从上至下的顺序保存这一帧的状态格，不保存计时文字。"""
-    profile: tuple
-    boxes: list
-    tiles: list
-    mountIndex: int | None
-
-    def sameIcons(self, other):
-        return (other is not None and self.profile == other.profile
-                and len(self.tiles) == len(other.tiles)
-                and all(tileDifference(a, b) <= 8 for a, b in zip(self.tiles, other.tiles)))
-
-    def changedSlot(self, other):
-        """只有增减一格且剩下的图标依次一致，才能把变化归到一个位置。"""
-        if other is None or self.profile != other.profile or abs(len(self.tiles)-len(other.tiles)) != 1:
-            return None
-        short, long = (self, other) if len(self.tiles) < len(other.tiles) else (other, self)
-        if short.mountIndex is not None:
-            return None
-        matches = []
-        for index in range(len(long.tiles)):
-            rest = long.tiles[:index]+long.tiles[index+1:]
-            if all(tileDifference(a, b) <= 8 for a, b in zip(short.tiles, rest)):
-                matches.append(index)
-        if len(matches) == 1 and long.mountIndex in (None, matches[0]):
-            return matches[0]
-        return None
-
-
-def tileDifference(a, b):
-    return cv2.norm(a, b, cv2.NORM_L1)/a.size
 
 
 @dataclass(frozen=True)
@@ -147,19 +100,6 @@ def parseCoords(text):
     return (int(m[1]), int(m[2])) if m else None
 
 
-def hasNameDot(mask, scale):
-    """文字末尾应有独立的小点，位置靠近字底。冒号的两个点不能合并成句点。"""
-    shapes = sorted(cv2.boundingRect(c) for c in cv2.findContours(
-        mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0])
-    if len(shapes) < 2:
-        return False
-    x, y, w, h = shapes[-1]
-    right = max(a+c for a, _, c, _ in shapes[:-1])
-    bottom = max(b+d for _, b, _, d in shapes[:-1])
-    return (scale <= min(w, h) and max(w, h) <= 3*scale
-            and 2*scale <= x-right <= 9*scale and abs(y+h-bottom) <= 3*scale)
-
-
 def unique(boxes, name):
     if len(boxes) > 1:
         raise Uncertain(f"检测到多个“{name}”，无法确认唯一目标")
@@ -168,7 +108,7 @@ def unique(boxes, name):
 
 class ReturnVision:
     """只解释当前帧。搜索范围、候选框和点击点同时供预览及故障排查使用。"""
-    def __init__(self, image, ocr=kOcr):
+    def __init__(self, image, ocr=kOcr, mountIcon=None):
         self.image = image
         self.h, self.w = image.shape[:2]
         self.ocr = ocr
@@ -178,9 +118,7 @@ class ReturnVision:
         self.focus = None
         self.mapName = None
         self.mountReason = ""
-        self.mountRow = None
-        self.mountProfile = None
-        self.missingMountName = False
+        self.mountIcon = mountIcon
         self.battleReason = ""
         self.battleButton = None
         self.battleTab = None
@@ -431,13 +369,27 @@ class ReturnVision:
         return None
 
     def mountState(self):
-        """True 骑乘、False 步行、None 证据不足。只使用当前帧，不沿用上次状态。"""
+        """单帧只匹配当前角色学到的图标。缺少图标、网格不完整或候选不唯一时返回未知。"""
         if "mount" not in self.cache:
-            self.cache["mount"] = self.detectMount()
+            state = None
+            if self.mountIcon is None:
+                self.mountReason = "请先学习本角色的坐骑图标"
+            elif (bar := self.statusBar()) is None:
+                self.mountReason = "无法确认完整状态栏"
+            else:
+                state, box = bar.match(self.mountIcon)
+                if state is True:
+                    self.hits["坐骑状态"] = box
+                    self.mountReason = "已匹配本角色的坐骑图标"
+                elif state is False:
+                    self.mountReason = "完整状态栏中未见本角色的坐骑图标"
+                else:
+                    self.mountReason = "坐骑图标相似或重复，无法确认"
+            self.cache["mount"] = state
         return self.cache["mount"]
 
-    def mountScale(self):
-        """按同起点的红蓝条区分两种头像布局。缺少蓝条时保留原有红条判断。"""
+    def statusScale(self):
+        """只用头像条估算状态格尺寸，不根据头像判断是否骑乘。"""
         corner = self.image[:120, :500]
 
         def bars(low, high):
@@ -459,257 +411,100 @@ class ReturnVision:
                 if max(w, bw) <= 160*unit:
                     # 头像边缘可能有几像素裁剪，优先采用邻近的常用缩放。
                     standard = min((0.8, 1, 1.25, 1.5, 1.75, 2), key=lambda s: abs(unit-s))
-                    return (standard if abs(unit-standard) <= 0.06*unit else unit), True
-        return self.healthScale(), False
+                    return standard if abs(unit-standard) <= 0.06*unit else unit
+        return self.healthScale()
 
-    def mountIcon(self, scale):
-        """只搜索小地图左侧的状态栏，要求边框和内部颜色分布同时匹配。"""
-        area = self.clip(Box(self.w-round(525*scale), round(48*scale),
-                             round(365*scale), round(60*scale)))
-        if area.w < 28*scale or area.h < 28*scale:
-            return None
-        strip = cv2.resize(self.crop(area), None, fx=1/scale, fy=1/scale)
-        # 归一化后图标为 28×28。每格 6×6，跳过边缘两像素，压缩后金边可能断开。
-        grid = cv2.blur(strip, (6, 6), anchor=(0, 0)).astype(np.float32)
-        height, width = strip.shape[0]-27, strip.shape[1]-27
+    @staticmethod
+    def statusBorder(image):
+        # 限制金色边框，避免灰色地面或树木在空格中被当成状态图标。
+        mask = cv2.inRange(image, (40, 80, 100), (165, 200, 225))
+        b, g, r = cv2.split(image.astype(np.int16))
+        mask[(r-b < 25) | (g-b < 12) | (r < g-6)] = 0
+        return mask
 
-        def hasBorder(side):
-            b, g, r = cv2.split(side.astype(np.int16))
-            return np.mean((g-b > 6) & (r >= g-8) & (r > 85) & (b > 25)) >= 0.2
-
-        matches = []
-        for reference in kMountBgr:
-            error = np.zeros((height, width), np.float32)
-            for i, color in enumerate(reference):
-                y, x = 2+6*(i//4), 2+6*(i%4)
-                diff = grid[y:y+height, x:x+width] - color
-                error += np.einsum("ijk,ijk->ij", diff, diff)
-            score, _, (x, y), _ = cv2.minMaxLoc(error)
-            if score > reference.size * 16**2:
-                continue
-            tile = strip[y:y+28, x:x+28]
-            sides = (tile[:2], tile[-2:], tile[:, :2], tile[:, -2:])
-            if sum(map(hasBorder, sides)) >= 3:
-                icon = Box(area.x+round(x*scale), area.y+round(y*scale), round(28*scale), round(28*scale))
-                # 同一图标相邻几个像素都可能命中，分开的第二个候选不能用于遮挡判断。
-                ys, xs = np.where(error <= reference.size * 16**2)
-                uniqueHit = np.ptp(xs) < 8 and np.ptp(ys) < 8
-                matches.append((icon, uniqueHit and score <= reference.size * 10**2))
-        if not matches:
-            return None
-        icon, strong = matches[0]
-        if self.mountProfile and len(matches) == 1 and strong:
-            left = self.statusTile(icon, -1, scale)
-            right = self.statusTile(icon, 1, scale)
-            if left is not None and right is not None and tileDifference(left, right) > 20:
-                self.mountRow = (icon, left, right)
-        return icon
-
-    def statusTile(self, icon, offset, scale):
+    def statusTile(self, box, scale):
         """状态栏图标宽 28、间隔 3 个界面单位。先核实四边，再取内部颜色。"""
-        x = icon.x + round(31*offset*scale)
-        box = Box(x, icon.y, icon.w, icon.h)
-        if self.clip(box) != box:
-            return None
         tile = self.crop(box)
-        border = cv2.inRange(tile, (40, 80, 100), (165, 200, 225))
-        # 奇数宽窗口归一化时可能有一个像素偏移。
-        pad = max(2, round(1.5*scale))
-        sides = (border[:pad], border[-pad:], border[:, :pad].T, border[:, -pad:].T)
-        if any(side.max(axis=0).mean() < 0.85*255 for side in sides):
+        # 非整数缩放时，外缘可能落在相邻像素上，四边分别检查一条窄带。
+        pad = max(2, round(2*scale))
+        margin = 1 if scale > 1 else 0
+        outer = self.crop(Box(box.x-margin, box.y-margin, box.w+2*margin, box.h+2*margin))
+
+        def coverageOf(mask):
+            width = pad + margin
+            sides = (mask[:width], mask[-width:], mask[:, :width].T, mask[:, -width:].T)
+            return [np.mean(side[:, margin:margin+box.w].max(axis=0) > 0) for side in sides]
+
+        gold = coverageOf(self.statusBorder(outer))
+        if sum(gold) < 2.6:
             return None
-        return cv2.resize(tile[pad:-pad, pad:-pad], (8, 8), interpolation=cv2.INTER_AREA)
+        # 压缩会使金边和相邻像素混色，再用宽松色域检查完整性。
+        coverage = coverageOf(cv2.inRange(outer, (40, 80, 100), (165, 200, 225)))
+        if min(coverage) < 0.78 or sum(coverage) < 3.5:
+            # 残留多条金边时可能是遮挡或定位偏移，不能把这格看成空白。
+            if sum(c >= 0.85 for c in coverage) >= 3:
+                raise Uncertain("状态图标边框不完整")
+            return None
+        return cv2.resize(tile[pad:-pad, pad:-pad], (kIconSize, kIconSize), interpolation=cv2.INTER_AREA)
 
     def statusBar(self):
-        """从小地图左侧第一格的金边对齐六列，逐行读到空行，缺格时放弃比较。"""
-        self.mountState()
-        if not self.mountProfile:
+        if "bar" not in self.cache:
+            try:
+                self.cache["bar"] = self.readStatusBar()
+            except Uncertain:
+                self.cache["bar"] = None
+        return self.cache["bar"]
+
+    def readStatusBar(self):
+        """按六列逐行读取，检查后续行是否存在断层，空白或截断的状态栏不判为步行。"""
+        scale = self.statusScale()
+        if not scale:
             return None
-        scale, name = self.mountProfile
         size = round(28*scale)
-        area = self.search("状态栏起点", Box(self.w-round(474*scale), round(52*scale),
-                                          round(56*scale), round(56*scale)))
-        if min(area.w, area.h) < size:
-            return None
-        mask = cv2.inRange(self.crop(area), (40, 80, 100), (165, 200, 225))
         rim = np.ones((size, size), np.float32)
         width = max(1, round(scale))
         rim[width:-width, width:-width] = 0
-        scores = cv2.matchTemplate(mask.astype(np.float32)/255, rim, cv2.TM_CCORR)
-        _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
-        if score < 0.6*rim.sum():
+        # 两种界面布局的首格相差约一个图标宽度，先找最左边的首格。
+        for offset in (460, 432):
+            area = self.search("状态栏起点", Box(self.w-round((offset+6)*scale), round(52*scale),
+                                              round(40*scale), round(56*scale)))
+            if min(area.w, area.h) < size:
+                return None
+            mask = self.statusBorder(self.crop(area))
+            scores = cv2.matchTemplate(mask.astype(np.float32)/255, rim, cv2.TM_CCORR)
+            _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+            if score < 0.38*rim.sum():
+                continue
+            x, y = area.x+dx, area.y+dy
+            # 新布局的第二格在 -429 附近，首格被遮挡时不能将它当成旧布局的起点。
+            if offset == 432 and abs(self.w-x-round(offset*scale)) > round(1.5*scale):
+                continue
+            if self.statusTile(Box(x, y, size, size), scale) is not None:
+                break
+        else:
             return None
-        x, y = area.x+dx, area.y+dy
         boxes, tiles = [], []
         gap = False
-        row = 0
-        while y+round(42*row*scale)+size <= self.h:
-            start = Box(x, y+round(42*row*scale), size, size)
-            count = len(tiles)
+        # 40 个状态最多占七行，空行下方也检查，避免把遮挡误判为末尾。
+        for row in range(7):
+            top = y+round(42*row*scale)
+            if top+size > self.h:
+                if not gap:
+                    return None
+                break
             for column in range(6):
-                tile = self.statusTile(start, column, scale)
+                box = Box(x+round(31*column*scale), top, size, size)
+                tile = self.statusTile(box, scale)
                 if tile is None:
                     gap = True
-                    continue
-                if gap:
+                elif gap:
                     return None
-                boxes.append(Box(x+round(31*column*scale), start.y, size, size))
-                tiles.append(tile)
-            if len(tiles) == count:
-                break
-            row += 1
+                else:
+                    boxes.append(box)
+                    tiles.append(tile)
         if not tiles or not gap:
             return None
-        mountIndex = None
-        if icon := self.hits.get("坐骑状态"):
-            a, b = icon.point()
-            for i, box in enumerate(boxes):
-                if box.x <= a < box.x+size and box.y <= b < box.y+size:
-                    mountIndex = i
-                    break
-            if mountIndex is None:
-                return None
-        return StatusBar((self.w, self.h, scale, name, x, y), boxes, tiles, mountIndex)
-
-    def stableMountIcon(self, before):
-        """同一角色、同一格连续命中后，取不含边缘背景的区域供发键前复核。"""
-        if not self.mountRow or not before.mountRow or self.mountProfile != before.mountProfile:
-            return None
-        icon, left, right = self.mountRow
-        old, oldLeft, oldRight = before.mountRow
-        if (icon != old or tileDifference(left, oldLeft) > 8
-                or tileDifference(right, oldRight) > 8):
-            return None
-        pad = round(icon.w/14)
-        return Box(icon.x+pad, icon.y+pad, icon.w-2*pad, icon.h-2*pad)
-
-    def confirmsDismount(self, before):
-        """只在发送下马键后使用。左邻不动、右邻补位才证明原坐骑状态已移除。"""
-        if (not self.missingMountName or not before.mountRow or not self.mountProfile
-                or self.mountProfile != before.mountProfile or "坐骑状态" in self.hits
-                or (self.w, self.h) != (before.w, before.h)):
-            return False
-        icon, left, right = before.mountRow
-        scale, _ = self.mountProfile
-        for offset, expected in ((-1, left), (0, right)):
-            tile = self.statusTile(icon, offset, scale)
-            if tile is None or tileDifference(tile, expected) > 8:
-                return False
-        return True
-
-    def matchNames(self, purple, area, scale, portrait, name):
-        cx = self.w//2
-        # 连接同一行的蓝紫色文字，要求与头像名称一致，避免把邻近玩家当作自己。
-        mask = cv2.dilate(purple, np.ones((2*round(scale)+1, 2*round(4*scale)+1), np.uint8))
-        found = []
-        for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
-            x, y, w, h = cv2.boundingRect(c)
-            box = Box(x+area.x, y+area.y, w, h)
-            if not (8*scale <= h <= 21*scale and h < w <= 215*scale and
-                    abs(box.point()[0]-cx) <= 18*scale):
-                continue
-            # 不同描边需要不同留白。仍要求完整名称一致，不能用近似字替代。
-            for pad in (1, 0, max(2, round(3*scale)), max(3, round(4*scale))):
-                text = self.single(Box(box.x-pad, box.y-pad, w+2*pad, h+2*pad))
-                if text.replace('”', '"') == name.replace('”', '"'):
-                    found.append(box)
-                    break
-                # 头像可能漏读尾点，头顶描边可能将它读成冒号。两处都有点才接受。
-                if (text in (name+".", name+":", name+"。") and
-                        hasNameDot(purple[y:y+h, x:x+w], scale)):
-                    gold = cv2.inRange(cv2.cvtColor(self.crop(portrait), cv2.COLOR_BGR2HSV),
-                                       (13, 60, 185), (40, 255, 255))
-                    if hasNameDot(gold, scale):
-                        found.append(box)
-                        break
-        return found
-
-    def detectMount(self):
-        scale, paired = self.mountScale()
-        if not scale:
-            self.mountReason = "无法定位头像状态条"
-            return None
-        left, top, right, bottom = (round(n*scale) for n in (90, 12, 203, 31))
-        portrait = Box(left, top, right-left, bottom-top)
-        name = self.single(portrait)
-        if len(name) < 2:
-            self.mountReason = "头像名称不清晰"
-            return None
-        cx, cy = self.w//2, self.h//2
-        half = round(150*scale)
-        # 近景下头顶名字可能高出数百像素。先核实本人，再判断状态图标和高度。
-        top = max(0, cy-round(390*scale))
-        area = self.clip(Box(cx-half, top, 2*half, cy-top))
-        hsv = cv2.cvtColor(self.crop(area), cv2.COLOR_BGR2HSV)
-        purple = cv2.inRange(hsv, (105, 95, 155), (150, 255, 255))
-        found = []
-        if scale >= 1.5:
-            # 大字号下，附近玩家的蓝字和特效容易与本人亮紫字粘连。
-            # 分色后分别核对全名，仍须在两组候选中唯一。
-            violet = cv2.inRange(hsv, (124, 95, 235), (131, 255, 255))
-            _, labels, stats, _ = cv2.connectedComponentsWithStats(violet)
-            keep = stats[:, cv2.CC_STAT_AREA] > 3*scale**2
-            keep[0] = False
-            violet[~keep[labels]] = 0
-            purple = cv2.subtract(purple, violet)
-            found.extend(self.matchNames(violet, area, scale, portrait, name))
-        outlines = self.matchNames(purple, area, scale, portrait, name)
-        # 大字号的字心与描边有时都能读出全名。仅合并一对近乎重合的框，
-        # 保留不受描边和特效影响的字心高度。不同位置的同名目标仍拒绝操作。
-        if len(found) == len(outlines) == 1:
-            a, b = found[0], outlines[0]
-            if (abs(a.y-b.y) <= scale and abs(a.x-b.x) <= 2*scale and
-                    a.h <= b.h <= a.h*1.25 and a.w <= b.w <= a.w*1.2):
-                # 描边可能包含末尾的小点，按完整名称计算水平中心。
-                found[0] = Box(b.x, a.y, b.w, a.h)
-                outlines.clear()
-        found.extend(outlines)
-        if len(found) > 1:
-            self.mountReason = "出现多个同名目标"
-            return None
-        if paired:
-            self.mountProfile = (scale, name)
-        icon = self.mountIcon(scale)
-        if icon:
-            self.hits["坐骑状态"] = icon
-        if not found:
-            self.missingMountName = True
-            if self.mountRow:
-                self.mountReason = "头顶名称被遮挡，头像双条、坐骑图标与相邻状态格吻合"
-                return True
-            self.mountReason = "未匹配到本人头顶名称"
-            return None
-        box = found[0]
-        self.hits["人物名"] = box
-        lift = cy-box.y-box.h/2
-        centered = paired and abs(box.point()[0]-cx) <= 6*scale
-        if icon:
-            # 大字号远景下骑乘名牌仍可能落在常规步行区间。须同时确认图标、双条和本人中轴。
-            # 转身时名牌随坐骑横移，仍须位于 matchNames 限定的中轴附近。
-            distant = scale >= 1.5 and paired and lift/scale >= 46 and lift/box.h >= 3.1
-            if distant or (lift/scale >= 75 and lift/box.h >= 5.4):
-                self.mountReason = "状态图标与本人名称高度一致"
-                return True
-            self.mountReason = "状态图标与人物高度不一致"
-            return None
-        # 较高的步行名字只在红蓝条相互印证、名字紧靠中轴且字高吻合时接受。
-        maxLift, maxRatio = (70, 4.6) if centered else (56, 4.2)
-        # 大字号描边和尾点可使步行名字框高达 15 个界面单位。
-        minRatio = 2.1 if centered and scale >= 1.5 and box.h <= 15*scale else 2.4
-        # 下马后人物朝向可能使名牌稍偏离中轴。仅在低位、双条匹配且白色描边清晰时接受。
-        if (paired and scale >= 1.5 and abs(box.point()[0]-cx) <= 10*scale and
-                32 <= lift/scale <= 36 and box.h <= 15*scale and 2.1 <= lift/box.h < 2.4):
-            outline = cv2.inRange(self.crop(box), (205, 205, 205), (255, 255, 255))
-            if np.mean(outline > 0) >= 0.1:
-                minRatio = 2.1
-        if 32 <= lift/scale <= maxLift and minRatio <= lift/box.h <= maxRatio:
-            self.mountReason = "本人名称处于步行高度"
-            return False
-        if 75 <= lift/scale <= 118 and 5.4 <= lift/box.h <= 8.8:
-            self.mountReason = "本人名称处于骑乘高度"
-            return True
-        self.mountReason = "人物高度不在可靠范围内"
-        return None
+        return StatusBar((self.w, self.h, scale, x, y), boxes, tiles)
 
     def skillIcon(self):
         """只在底部工具栏匹配剑形和金棕色，合并同一图标的不同缩放命中。"""

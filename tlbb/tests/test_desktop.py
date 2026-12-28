@@ -20,6 +20,7 @@ from desktop_api import DesktopApi
 from return_task import ReturnTask, RouteFailure
 from return_vision import Box, ReturnVision, Uncertain, kDialog, Panel, parseCoords
 from role_config import RoleStore, newRole, validateRole
+from mount_samples import learnedRole
 from task_manager import TaskManager
 from vision_preview import previewShot
 from window_capture import Geometry, Shot, WindowCapture, WindowChanged, listWindows
@@ -405,7 +406,7 @@ class VisionTest(unittest.TestCase):
         for limit, age in ((30, 9), (30, 30), (30, 31), (5, 6), (60, 45)):
             with self.subTest(limit=limit, age=age):
                 io = GameIO(1, 2, threading.Event(), Mock(), threading.RLock())
-                ReturnTask(dict(newRole(), frameTimeout=limit), io)
+                ReturnTask(dict(learnedRole(), frameTimeout=limit), io)
                 io.camera = Mock()
                 io.camera.bounds.return_value = bounds
                 io.keyboard = Mock()
@@ -682,9 +683,6 @@ class RoleTest(unittest.TestCase):
 
 class Replay:
     """预录步骤代替游戏。只在模拟点击正确目标后切换到下一帧。"""
-    missingMountName = False
-    mountRow = None
-    mountProfile = None
 
     def __init__(self, scene, origin="大理"):
         self.scene = scene
@@ -837,7 +835,7 @@ class HellReplay(Replay):
 class MengpoTest(unittest.TestCase):
     def setUp(self):
         self.io = HellReplay()
-        self.task = ReturnTask(newRole(), self.io)
+        self.task = ReturnTask(learnedRole(), self.io)
         clock = patch("return_task.time.monotonic", side_effect=lambda: self.io.now)
         clock.start()
         self.addCleanup(clock.stop)
@@ -911,7 +909,7 @@ class FlowTest(unittest.TestCase):
         io.index = 4
         position = io.position
         io.position = lambda: (None, None) if io.index in (4, 5) else position()
-        task = ReturnTask(newRole(), io)
+        task = ReturnTask(learnedRole(), io)
         task.routeOnce(recovering=True)
         self.assertTrue(task.completed)
         self.assertEqual(io.actions, ["点击开启", "ESC"])
@@ -931,7 +929,7 @@ class FlowTest(unittest.TestCase):
                 first.systemOptions.return_value = second.systemOptions.return_value = None
                 first.worldTarget.return_value = None
                 second.worldTarget.return_value = opened
-                task = ReturnTask(newRole(), io)
+                task = ReturnTask(learnedRole(), io)
                 task.until = Mock(return_value=True)
                 with patch("game_io.ReturnVision", side_effect=[first, second]):
                     def openMap():
@@ -950,14 +948,14 @@ class FlowTest(unittest.TestCase):
         io.index = 3
         io.worldVisible = True
         with self.assertRaisesRegex(RouteFailure, "未定位到雪原"):
-            ReturnTask(newRole(), io).worldRoute("洛阳")
+            ReturnTask(learnedRole(), io).worldRoute("洛阳")
         self.assertEqual(io.actions, [])
 
     def testUnconfirmedMapKeyIsNotSentTwice(self):
         io = Replay("雪原", "洛阳")
         io.index = 3
         io.worldTarget = Mock(return_value=None)
-        task = ReturnTask(newRole(), io)
+        task = ReturnTask(learnedRole(), io)
         task.until = Mock(return_value=None)
         with self.assertRaisesRegex(RouteFailure, "前台复核仍未识别到世界地图"):
             task.worldRoute("洛阳")
@@ -966,7 +964,7 @@ class FlowTest(unittest.TestCase):
     def testStartFromOtherMaps(self):
         for origin in ("苏州", "洛阳", "大理", "光明殿", "大理寺", "地府入口", "苗人洞"):
             with self.subTest(origin=origin):
-                role = newRole()
+                role = learnedRole()
                 io = Replay("雪原", origin)
                 io.index = 3
                 ReturnTask(role, io).cycle()
@@ -975,7 +973,7 @@ class FlowTest(unittest.TestCase):
                 self.assertEqual(io.index, 8)
 
     def testStartInTargetMapThenChangeMap(self):
-        role = newRole()
+        role = learnedRole()
         role["scene"] = "苗人洞"
         io = Replay("苗人洞", "苏州")
         io.index = 6
@@ -994,7 +992,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(io.index, 8)
 
     def testStartAtDestination(self):
-        role = newRole()
+        role = learnedRole()
         role["actions"]["battle"] = {"key": "F3"}  # 旧配置不能触发按键
         io = Replay("雪原")
         io.index = 8
@@ -1007,7 +1005,7 @@ class FlowTest(unittest.TestCase):
     def testSingleMisreadAfterArrival(self):
         io = Replay("雪原")
         io.index = 8
-        task = ReturnTask(newRole(), io)
+        task = ReturnTask(learnedRole(), io)
         task.cycle()
         io.position = Mock(side_effect=[("苏州", (10, 20)), ("雪原", (15, 28))])
         task.cycle()
@@ -1018,7 +1016,7 @@ class FlowTest(unittest.TestCase):
         io = Replay("雪原")
         io.position = lambda: (None, None)
         with self.assertRaisesRegex(RouteFailure, "地图名无法确认"):
-            ReturnTask(newRole(), io).routeOnce(recovering=False)
+            ReturnTask(learnedRole(), io).routeOnce(recovering=False)
         self.assertEqual((io.actions, io.index), ([], 0))
 
     def testNoToggleOrScrollWhenNpcIsMissing(self):
@@ -1026,7 +1024,7 @@ class FlowTest(unittest.TestCase):
         io.index = 1
         io.npc = lambda: None
         with self.assertRaisesRegex(RouteFailure, "寻找孟婆"):
-            ReturnTask(newRole(), io).routeOnce(recovering=False)
+            ReturnTask(learnedRole(), io).routeOnce(recovering=False)
         self.assertEqual(io.index, 1)
         self.assertTrue(io.foreground)
 
@@ -1034,13 +1032,13 @@ class FlowTest(unittest.TestCase):
         io = Replay("雪原")
         io.position = Mock(side_effect=[("雪原", pos) for pos in
                                         ((107, 109), None, (107, 109), (107, 109))])
-        ReturnTask(newRole(), io).verifyArrival()
+        ReturnTask(learnedRole(), io).verifyArrival()
         self.assertEqual(io.position.call_count, 4)
 
     def testNoClickAfterForegroundFailure(self):
         io = Replay("雪原")
         io.see = Mock(side_effect=[io, Uncertain("无法切换前台")])
-        task = ReturnTask(newRole(), io)
+        task = ReturnTask(learnedRole(), io)
         with patch.object(task, "until", return_value=None):
             with self.assertRaisesRegex(Uncertain, "前台"):
                 task.transition("寻路", lambda v: v.entry(), lambda v: None)
@@ -1048,7 +1046,7 @@ class FlowTest(unittest.TestCase):
 
     def testCompleteRoutes(self):
         for scene in ("雪原", "苗人洞"):
-            role = newRole()
+            role = learnedRole()
             role["scene"] = scene
             io = Replay(scene)
             task = ReturnTask(role, io)
@@ -1060,7 +1058,7 @@ class FlowTest(unittest.TestCase):
 
     def testMissingEvidence(self):
         io = Replay("雪原")
-        role = newRole()
+        role = learnedRole()
         io.position = lambda: ("雪原", None)
         task = ReturnTask(role, io)
         with patch("return_task.time.monotonic", side_effect=[0, 101]):
@@ -1072,7 +1070,7 @@ class FlowTest(unittest.TestCase):
 
     def testNoDuplicateAfterFallback(self):
         io = Replay("雪原")
-        task = ReturnTask(newRole(), io)
+        task = ReturnTask(learnedRole(), io)
         with patch.object(task, "until", return_value=None):
             task.transition("寻路", lambda v: v.locate("寻路"), lambda v: v.locate("孟婆"))
         self.assertEqual(io.index, 1)
@@ -1082,7 +1080,7 @@ class FlowTest(unittest.TestCase):
         io = Replay("雪原")
         io.index = 7
         io.verifyFields = lambda *_: False
-        task = ReturnTask(newRole(), io)
+        task = ReturnTask(learnedRole(), io)
         with self.assertRaises(Uncertain):
             task.navigate()
         self.assertEqual(io.index, 7)
@@ -1101,8 +1099,8 @@ class FlowTest(unittest.TestCase):
         executed = []
         manager = TaskManager(FakeIO, Job)
         with manager.inputLock:
-            manager.start(newRole("甲"), 1, 12)
-            manager.start(newRole("乙"), 2, 13)
+            manager.start(learnedRole("甲"), 1, 12)
+            manager.start(learnedRole("乙"), 2, 13)
             manager.shutdown()
         self.assertEqual(executed, [])
         self.assertFalse(manager.workers)
@@ -1126,7 +1124,7 @@ class FlowTest(unittest.TestCase):
                     raise RouteFailure("寻路超时")
 
         manager = TaskManager(FakeIO, FailedRoute)
-        role = dict(newRole(), interval=600)
+        role = dict(learnedRole(), interval=600)
         try:
             manager.start(role, 1, 12)
             self.assertTrue(cooling.wait(2))
@@ -1134,7 +1132,7 @@ class FlowTest(unittest.TestCase):
             manager.inputLock.release()
             self.assertIn("600 秒后", manager.snapshot()[role["id"]]["step"])
             with self.assertRaises(ValueError):
-                manager.start(newRole("乙"), 1, 12)
+                manager.start(learnedRole("乙"), 1, 12)
             manager.stop(role["id"])
             self.assertTrue(closed.wait(2))
         finally:
@@ -1150,7 +1148,7 @@ class FlowTest(unittest.TestCase):
                 raise Uncertain("坐标未确认")
 
         manager = TaskManager(GameIO, FailedTask)
-        a, b = newRole(), newRole()
+        a, b = learnedRole(), learnedRole()
         def waitForEnd(role):
             with manager.lock:
                 worker = manager.workers.get(role["id"])
@@ -1187,7 +1185,7 @@ class FlowTest(unittest.TestCase):
                     self.io.wait(300)
 
         manager = TaskManager(FakeIO, Waiting)
-        a, b = newRole("甲"), newRole("乙")
+        a, b = learnedRole("甲"), learnedRole("乙")
         try:
             manager.start(a, 1, 12)
             with self.assertRaises(ValueError):
