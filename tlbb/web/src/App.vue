@@ -11,7 +11,7 @@ const clickDraft = ref<ClickConfig>(), applied = ref<ClickConfig>(), hotkeyError
 const actionNames: Record<Action,string> = {dismount:'上下马键',summon:'召唤宠物'}
 const labels: Record<Status,string> = {running:'运行中',idle:'未运行',stopping:'停止中',paused:'需检查'}
 const phaseLabels: Record<ReturnPhase,string> = {returning:'回点执行中',monitoring:'持续监测中',
-  reviving:'正在起身',waitingRevive:'等待手动起身',retrying:'等待重试'}
+  reviving:'正在起身',waitingRevive:'等待手动起身',retrying:'自动重试',observing:'暂停输入 · 观察中'}
 const roles = ref<Role[]>([]), keys = ref<string[]>([]), windows = ref<GameWindow[]>([])
 const selected = ref(''), bindings = ref<Record<string,string>>({}), states = ref<States>({})
 const busy = ref(false), previewing = ref(false), message = ref('正在连接本地助手…')
@@ -21,11 +21,24 @@ const role = computed(() => roles.value.find(r=>r.id===selected.value))
 const state = computed(() => states.value[tab.value==='click' ? 'click' : selected.value])
 const status = (id:string):Status => states.value[id]?.status ?? 'idle'
 const active = (id:string) => ['running','stopping'].includes(status(id))
+function taskTone(task?: States[string]){
+  if(statusUnavailable.value) return 'paused'
+  if(task?.kind==='return'){
+    if(task.status==='paused') return 'halted'
+    if(task.status==='running'){
+      if(task.phase==='retrying') return 'retrying'
+      if(task.phase==='observing' || task.phase==='waitingRevive') return 'observing'
+    }
+  }
+  return task?.status
+}
 const taskLabel = (task?: States[string]) =>
   statusUnavailable.value ? '状态未同步' : !task ? labels.idle :
+    task.status==='paused' && task.kind==='return' ? '已停止 · 需处理' :
     task.status==='running' && task.kind==='learn' ? '学习中' :
     task.status==='running' && task.phase ? phaseLabels[task.phase] : labels[task.status]
 const returnState = computed(()=>state.value?.kind==='return' || state.value?.kind==='learn' ? state.value : undefined)
+const returnTone = computed(()=>taskTone(returnState.value))
 const running = computed(()=>roles.value.filter(r=>active(r.id)).length)
 const clicking = computed(()=>active('click'))
 const returning = computed(()=>roles.value.some(r=>active(r.id) && ['return','learn'].includes(states.value[r.id].kind)))
@@ -135,7 +148,7 @@ async function start(learn=false){
   if(seq!==revision) return
   revision++
   updateStates(data)
-  notify(learn ? '' : '配置已保存，任务已启动')
+  notify(learn ? '' : tab.value==='return' ? '角色配置已保存' : '配置已保存，任务已启动')
 }
 async function stop(id:string|null){
   const seq=++revision
@@ -210,9 +223,9 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
         :disabled="busy" @click="choose(r.id)">
         <span class="flex items-center justify-between gap-2">
           <b class="truncate">{{r.name || '未命名'}}</b>
-          <span class="badge" :class="statusUnavailable ? 'paused' : status(r.id)">{{taskLabel(states[r.id])}}</span>
+          <span class="badge" :class="taskTone(states[r.id])">{{taskLabel(states[r.id])}}</span>
         </span>
-        <small v-if="active(r.id)" class="block truncate">{{taskNames[states[r.id].kind]}} · {{states[r.id].step}}</small>
+        <small v-if="active(r.id) || taskTone(states[r.id])==='halted'" class="block truncate" :title="states[r.id].step">{{taskNames[states[r.id].kind]}} · {{states[r.id].step}}</small>
         <small v-else-if="tab==='keys'" class="block truncate">{{r.autoKey.sequence || '未设置按键序列'}}</small>
         <small v-else>{{r.scene}} · {{r.x}}, {{r.y}}</small>
       </button>
@@ -255,15 +268,20 @@ onUnmounted(()=>{window.clearInterval(timer);window.removeEventListener('pywebvi
         </div>
       </template>
       <template v-else>
-      <section v-if="tab==='return'" class="return-status" :class="statusUnavailable ? 'paused' : returnState?.status"
-        aria-label="回点任务状态">
-        <strong class="badge" role="status">{{taskLabel(returnState)}}</strong>
+      <section v-if="tab==='return'" class="return-status" :class="returnTone"
+        aria-label="回点任务状态" role="status">
+        <strong class="badge">{{taskLabel(returnState)}}</strong>
         <span v-if="statusUnavailable">未能读取最新状态，正在重连</span>
         <span v-else-if="returnState?.status==='running' && returnState.phase==='monitoring'">
           到点后继续运行 · 自动战斗{{returnState.battleState || '未确认'}}
         </span>
         <span v-else>{{returnState?.step || '启动回点后将显示当前阶段'}}</span>
-        <small v-if="!statusUnavailable && returnState?.status==='running' && returnState.kind==='return'">
+        <small v-if="returnTone==='halted'">不会自动恢复，请处理后重新点击「开始回点」</small>
+        <small v-else-if="returnTone==='observing'">
+          每 {{returnState?.interval ?? role.interval}} 秒只读检查，确认恢复后自动继续<span v-if="returnState?.lastCheck"> · 最近检查 {{returnState.lastCheck}}</span>
+        </small>
+        <small v-else-if="returnTone==='retrying'">任务仍在运行，无需手动重启</small>
+        <small v-else-if="!statusUnavailable && returnState?.status==='running' && returnState.kind==='return'">
           间隔 {{returnState.interval ?? role.interval}} 秒<span v-if="returnState.lastCheck"> · 最近巡检 {{returnState.lastCheck}}</span>
         </small>
       </section>

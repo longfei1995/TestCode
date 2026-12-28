@@ -9,9 +9,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from game_io import Stopped
+from game_io import FocusLost, FrameExpired, Stopped
 from return_task import RestartRoute, ReturnTask, RouteFailure
-from return_vision import Box, ReturnVision, Uncertain
+from return_vision import Box, Observe, ReturnVision, Uncertain
 from mount_samples import learnedRole
 
 
@@ -474,6 +474,167 @@ class BattleTest(unittest.TestCase):
             self.io.battleState = lambda: state
             self.assertPaused([])
             self.assertEqual(self.io.clicks, [])
+
+
+class ObservationTest(unittest.TestCase):
+    """跑完整工作循环，所有输入、截图和等待均为模拟。"""
+
+    def setUp(self):
+        self.io = io = TravelIO()
+        self.role = dict(learnedRole(), interval=7)
+        self.task = ReturnTask(self.role, io)
+        io.here = self.task.scene, self.task.target
+        io.shot = Mock(bounds="原窗口")
+        io.check = Mock()
+        self.frames = 0
+        self.states = []
+        self.onFrame = lambda n: None
+        original = io.see
+
+        def see(front=False, passive=False):
+            if passive:
+                self.assertFalse(front)
+                self.frames += 1
+                self.assertLess(self.frames, 12, "未能恢复")
+                self.onFrame(self.frames)
+            return original(front)
+
+        def progress(**state):
+            self.states.append(state)
+            if state["phase"] == "monitoring":
+                raise Stopped()
+
+        io.progress = progress
+        io.see = see
+        clock = patch("return_task.time.monotonic", side_effect=lambda: io.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def runToMonitor(self, frames):
+        with self.assertRaises(Stopped):
+            self.task.run()
+        self.assertEqual(self.frames, frames)
+        self.assertEqual(self.states[-1]["phase"], "monitoring")
+        self.assertEqual(sum("暂停输入，持续观察" in line for line in self.io.logs), 1)
+
+    def testUnclearMountWaitsForConsistentFreshFrames(self):
+        io = self.io
+        io.mounted = None
+        def update(n):
+            self.assertEqual(io.keys + io.clicks, [])
+            io.mounted = n == 1
+            if n == 3:
+                io.shot.bounds = "移动后"
+        self.onFrame = update
+        io.check.side_effect = [0, 0, 0, FrameExpired("帧过期"), 0, 0]
+        self.runToMonitor(6)
+        self.assertEqual(io.keys, ["ESC"])
+        self.assertTrue(any(s["phase"] == "observing" and "下马" in s["step"] for s in self.states))
+        self.assertTrue(any(s.get("lastCheck") and s["step"] == "帧过期" for s in self.states))
+
+    def testDelayedDismountDoesNotRepeatKey(self):
+        io = self.io
+        io.mountState = lambda: True if not io.keys else (None if self.frames < 2 else False)
+        self.runToMonitor(3)
+        self.assertEqual(io.keys, ["F10", "ESC"])
+
+    def testPanelRemainsOpenUntilUserClosesIt(self):
+        self.io.panelOpen = True
+        self.io.escapeClosesPanel = False
+        def update(n):
+            self.assertEqual(self.io.keys, ["F10", "ESC"])
+            self.io.panelOpen = n < 3
+        self.onFrame = update
+        self.runToMonitor(4)
+
+    def testMissingIconDoesNotRepeatSummon(self):
+        self.role["actions"]["summon"]["enabled"] = True
+        self.io.skillIcon = lambda: None if self.frames < 3 else Box(10, 10, 20, 20)
+        self.runToMonitor(4)
+        self.assertEqual(self.io.keys, ["F10", "F5", "ESC"])
+        self.assertEqual(self.io.clicks, ["技能", "战斗", "开启"])
+
+    def testLateBattleConfirmationWhileChasing(self):
+        io = self.io
+        io.battleState = lambda: ("已开启" if self.frames >= 2 else "未确认") if io.fighting else "已关闭"
+        self.onFrame = lambda n: setattr(io, "here", ("雪原", (11, n)))
+        self.runToMonitor(3)
+        self.assertEqual(io.clicks, ["技能", "战斗", "开启"])
+        self.assertTrue(self.task.completed)
+
+    def testTwoFailedBattleClicksWaitForManualStart(self):
+        io = self.io
+        io.battleState = lambda: "已关闭" if self.frames < 5 else "已开启"
+        self.runToMonitor(6)
+        self.assertEqual(io.clicks.count("开启"), 2)
+
+    def testConfirmedOffAfterAmbiguousResultUsesOnlyRemainingRetry(self):
+        io = self.io
+        def state():
+            if io.clicks.count("开启") == 2:
+                return "已开启"
+            return "未确认" if io.fighting and not self.frames else "已关闭"
+        io.battleState = state
+        self.runToMonitor(2)
+        self.assertEqual(io.clicks.count("开启"), 2)
+
+    def testDeathCanInterruptObservationWithoutFocusStealing(self):
+        self.role["revive"] = True
+        self.io.dead = True
+        self.task.arriving = True
+        self.task.pending = "button"
+        self.task.observe(FocusLost("失去焦点", lambda v: self.frames >= 3))
+        self.assertEqual(self.frames, 4)
+        self.assertEqual(self.io.keys + self.io.clicks, [])
+        self.assertIsNone(self.task.pending)
+
+    def testManualReviveWaitsWithoutInput(self):
+        self.io.dead = True
+        self.onFrame = lambda n: setattr(self.io, "dead", n < 3)
+        self.runToMonitor(4)
+        self.assertIn("waitingRevive", [state["phase"] for state in self.states])
+
+    def testDeathDuringObservationReplacesOldWaitReason(self):
+        self.io.mounted = None
+        def update(n):
+            self.io.dead = n < 3
+            self.io.mounted = False
+            self.assertEqual(self.io.keys + self.io.clicks, [])
+        self.onFrame = update
+        self.runToMonitor(4)
+        self.assertTrue(any(s["phase"] == "waitingRevive" and "手动起身" in s["step"] for s in self.states))
+
+    def testAmbiguousSkillWaitsForUniqueResult(self):
+        def icon():
+            if self.frames < 3:
+                raise Observe("多个技能图标", lambda v: v.skillIcon())
+            return Box(10, 10, 20, 20)
+        self.io.skillIcon = icon
+        self.runToMonitor(4)
+        self.assertEqual(self.io.clicks, ["技能", "战斗", "开启"])
+
+    def testLateSkillPanelDoesNotToggleIconAgain(self):
+        io = self.io
+        click = io.click
+        def delayed(point):
+            click(point)
+            if point == (20, 20):
+                io.skillVisible, io.battleTab = False, None
+        def update(n):
+            if n == 2:
+                io.skillVisible, io.battleTab = True, Box(30, 30, 20, 20)
+        io.click = delayed
+        self.onFrame = update
+        self.runToMonitor(3)
+        self.assertEqual(io.clicks, ["技能", "战斗", "开启"])
+
+    def testFatalFailureEscapesObservation(self):
+        self.io.mounted = None
+        self.io.check.side_effect = Uncertain("绑定窗口已关闭")
+        with self.assertRaisesRegex(Uncertain, "绑定窗口已关闭"):
+            self.task.run()
+        self.assertEqual(self.frames, 1)
+        self.assertEqual(self.io.keys + self.io.clicks, [])
 
 
 class RecoveryTest(unittest.TestCase):

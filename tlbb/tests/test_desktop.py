@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from game_io import FrameExpired, GameIO, Stopped
 from desktop_api import DesktopApi
 from return_task import ReturnTask, RouteFailure
-from return_vision import Box, ReturnVision, Uncertain, kDialog, Panel, parseCoords
+from return_vision import Box, Observe, ReturnVision, Uncertain, kDialog, Panel, parseCoords
 from role_config import RoleStore, newRole, validateRole
 from mount_samples import learnedRole
 from task_manager import TaskManager
@@ -1105,6 +1105,51 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(executed, [])
         self.assertFalse(manager.workers)
 
+    def testPassiveCaptureNeverActivatesWindow(self):
+        io = GameIO(1, 12, threading.Event(), Mock(), threading.RLock())
+        io.camera = Mock(reason="暂无画面")
+        io.camera.take.return_value = None
+        io.activate = Mock()
+        io.exclusive = Mock()
+        with self.assertRaisesRegex(Observe, "暂无画面"):
+            io.see(passive=True)
+        io.activate.assert_not_called()
+        io.exclusive.assert_not_called()
+        io.camera.take.assert_called_once()
+
+    def testObservationKeepsRoleButReleasesInputAndCanStop(self):
+        waiting = threading.Event()
+        class FakeIO(GameIO):
+            def wait(self, seconds=0):
+                if seconds == 600:
+                    waiting.set()
+                super().wait(seconds)
+
+        class Blocked(ReturnTask):
+            def routeOnce(self, recovering):
+                with self.io.exclusive():
+                    raise Observe("无法确认步行")
+
+        manager = TaskManager(FakeIO, Blocked)
+        role = dict(learnedRole(), interval=600)
+        try:
+            manager.start(role, 1, 12)
+            self.assertTrue(waiting.wait(2))
+            state = manager.snapshot()[role["id"]]
+            self.assertEqual((state["status"], state["phase"]), ("running", "observing"))
+            self.assertIn("无法确认步行", state["step"])
+            self.assertTrue(manager.inputLock.acquire(timeout=1))
+            manager.inputLock.release()
+            with self.assertRaises(ValueError):
+                manager.start(learnedRole("乙"), 1, 12)
+            with self.assertRaises(ValueError):
+                manager.checkStart("click", "click", None)
+            manager.stop(role["id"])
+        finally:
+            manager.shutdown()
+        state = manager.snapshot()[role["id"]]
+        self.assertEqual((state["status"], state["phase"]), ("idle", None))
+
     def testCooldownReleasesInputAndCanStop(self):
         cooling = threading.Event()
         closed = threading.Event()
@@ -1131,6 +1176,7 @@ class FlowTest(unittest.TestCase):
             self.assertTrue(manager.inputLock.acquire(timeout=1))
             manager.inputLock.release()
             self.assertIn("600 秒后", manager.snapshot()[role["id"]]["step"])
+            self.assertEqual(manager.snapshot()[role["id"]]["phase"], "retrying")
             with self.assertRaises(ValueError):
                 manager.start(learnedRole("乙"), 1, 12)
             manager.stop(role["id"])
@@ -1159,6 +1205,7 @@ class FlowTest(unittest.TestCase):
             manager.start(a, 1, 12)
             waitForEnd(a)
             state = manager.snapshot()[a["id"]]
+            self.assertEqual((state["status"], state["phase"]), ("paused", None))
             self.assertTrue(state["hasFailure"])
             self.assertNotIn("data:image", str(state))
             self.assertTrue(manager.failures[a["id"]]["src"].startswith("data:image/jpeg"))

@@ -121,6 +121,8 @@ class TaskManager:
                         report(f"释放截图资源时出错：{exc}")
                     with self.lock:
                         state["status"] = "idle" if stop.is_set() else status
+                        if kind == "return":
+                            state.update(phase=None, battleState=None, lastCheck=None)
                         if failure and not stop.is_set():
                             self.failures[roleId] = failure
                             state["hasFailure"] = True

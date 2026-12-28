@@ -13,7 +13,7 @@ import win32gui
 import win32process
 from PIL import ImageGrab
 
-from return_vision import Uncertain
+from return_vision import Observe, Uncertain
 
 
 def enableDpi():
@@ -55,10 +55,10 @@ def geometry(hwnd, pid):
     if not win32gui.IsWindow(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1] != pid:
         raise Uncertain("绑定窗口已关闭，请重新绑定")
     if win32gui.IsIconic(hwnd) or not win32gui.IsWindowVisible(hwnd):
-        raise Uncertain("窗口已最小化或隐藏，请先还原")
+        raise Observe("窗口已最小化或隐藏，请先还原")
     _, _, w, h = win32gui.GetClientRect(hwnd)
     if w < 480 or h < 320:
-        raise Uncertain("游戏窗口过小")
+        raise Observe("游戏窗口过小，请放大窗口")
     return Geometry(*win32gui.ClientToScreen(hwnd, (0, 0)), w, h,
                     ctypes.windll.user32.GetDpiForWindow(wintypes.HWND(hwnd)))
 
@@ -90,7 +90,7 @@ class Shot:
     stamp: float
 
 
-class WindowChanged(Uncertain):
+class WindowChanged(Observe):
     """采集期间窗口发生变化，需丢弃旧画面。"""
 
 

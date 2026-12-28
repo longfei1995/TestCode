@@ -3,9 +3,9 @@ import time
 from contextlib import nullcontext
 from datetime import datetime
 
-from game_io import FrameExpired
+from game_io import FocusLost, FrameExpired
 from mount_icon import decodeIcon
-from return_vision import Uncertain
+from return_vision import Observe, Uncertain
 
 kStallSeconds = 12
 kRecoveryLimit = 2
@@ -43,9 +43,10 @@ class ReturnTask:
         self.riding = None
         self.nextDeathCheck = 0
         self.travelDeadline = None
-        self.restoringBattle = False
         self.lastMonitor = None
         self.checkBattleClose = False
+        self.waitingRevive = False
+        self.resetArrival()
 
     def setPhase(self, phase, battleState=None, step=None):
         progress = getattr(self.io, "progress", None)
@@ -55,6 +56,8 @@ class ReturnTask:
                 values["step"] = step
             if battleState is not None:
                 values["lastCheck"] = datetime.now().strftime("%H:%M:%S")
+            elif phase in ("observing", "retrying", "returning"):
+                values["lastCheck"] = None
             progress(**values)
 
     def see(self, front=False, beforeInput=False):
@@ -86,7 +89,7 @@ class ReturnTask:
             if closed >= 2:
                 io.report("已连续确认系统选项菜单关闭")
                 return view
-        raise Uncertain("系统选项菜单仍未确认关闭，已暂停，请手动关闭后重试")
+        raise Observe("系统选项菜单仍未确认关闭，请手动关闭")
 
     def checkTrip(self, view, beforeInput):
         if self.travelDeadline is not None and time.monotonic() >= self.travelDeadline:
@@ -96,7 +99,7 @@ class ReturnTask:
             if beforeInput or not view.healthScale() or time.monotonic() >= self.nextDeathCheck:
                 if view.revive():
                     if not self.role["revive"]:
-                        raise Uncertain("途中死亡，未开启死亡后立即起身，请手动处理")
+                        raise Observe("途中死亡，未开启死亡后立即起身，请手动起身")
                     raise RestartRoute("途中死亡")
                 self.nextDeathCheck = time.monotonic()+6
             if self.leftHell and view.position()[0] == "地府":
@@ -250,7 +253,8 @@ class ReturnTask:
         def landing(view):
             point = view.sceneTarget(scene)
             if point is None and view.sceneLayout(scene):
-                raise Uncertain(f"已打开{scene}场景图，但未确认可点击地面；已暂停，不重复点击世界地图")
+                raise Observe(f"已打开{scene}场景图，但未确认可点击地面，不重复点击世界地图",
+                              lambda v: v.sceneTarget(scene) or v.confirm(scene) or v.position()[0] == scene)
             return point
 
         if not self.transition("点击场景图跨图寻路", landing, ready,
@@ -367,6 +371,8 @@ class ReturnTask:
                     io.report(f"{blockReason(view)}，暂不{action}")
                     return False
                 io.key(key)
+                if not wanted:
+                    self.pending = "dismount"
                 io.report(f"{action} · 已发送 {key} · 第 {attempt+1} 次，等待连续两帧确认")
             # 读条时其余角色仍能操作。状态不明时不能靠重复切换试探。
             previous = None
@@ -521,13 +527,23 @@ class ReturnTask:
     def battleStatus(self, view):
         state = view.battleState()
         if state in ("冲突", "受限"):
-            raise Uncertain(view.battleReason + "，已暂停开战")
+            raise Observe(view.battleReason, lambda v: v.battleState() not in ("冲突", "受限"))
         return state if view.battleButton else "未确认"
+
+    def buttonReady(self, view):
+        return self.battleStatus(view) in ("已开启", "已关闭")
+
+    def tabReady(self, view):
+        return self.buttonReady(view) or view.battleTab
+
+    def skillReady(self, view):
+        return self.tabReady(view) or (not view.skillVisible and view.skillIcon())
 
     def openBattle(self, retry=False):
         """每一步都在前台重新定位。按钮未确认时不回退到上一步，也不重复点击图标。"""
         io = self.io
-        opened = selected = retry
+        selected = retry or self.pending == "button"
+        opened = selected or self.pending == "tab"
         previous = None
         for sample in range(8):
             if sample:
@@ -535,15 +551,17 @@ class ReturnTask:
             with io.exclusive():
                 view = self.see(front=True, beforeInput=True)
                 if view.position() != (self.scene, self.target):
-                    raise Uncertain("开战前无法确认目标位置，已暂停")
+                    raise Observe("开战前无法确认目标位置")
                 if view.mountState() is True:
-                    raise Uncertain("开战前检测到重新骑乘，已暂停")
+                    raise Observe("开战前检测到重新骑乘")
                 if view.panel():
-                    raise Uncertain("开战前自动寻路面板仍打开，已暂停")
+                    raise Observe("开战前自动寻路面板仍打开，请收起面板", lambda v: not v.panel())
                 state = self.battleStatus(view)
                 if view.battleButton:
                     selected = True
                     if state == "已开启":
+                        self.sawBattleOn = True
+                        self.pending = "verify"
                         io.report("已显示“关闭自动战斗”，保持当前状态并复核")
                         return False
                     # OCR 框的边缘可能抖动，要求两帧的中心落在同一按钮内。
@@ -556,6 +574,8 @@ class ReturnTask:
                             previous = None
                             continue
                         io.click(view.battleButton.point())
+                        self.battleClicks += 1
+                        self.pending = "verify"
                         io.report("已点击“开启自动战斗”，等待按钮变为“关闭自动战斗”")
                         return True
                     previous = view.battleButton if state == "已关闭" else None
@@ -565,6 +585,7 @@ class ReturnTask:
                     selected = True
                 elif view.battleTab:
                     io.click(view.battleTab.point())
+                    self.pending = "button"
                     io.report("已点击技能面板的“战斗”选项卡")
                     selected = True
                 elif view.skillVisible:
@@ -573,13 +594,14 @@ class ReturnTask:
                     icon = view.skillIcon()
                     if icon:
                         io.click(icon.point())
+                        self.pending = "tab"
                         io.report("已点击技能图标，等待技能面板")
                         opened = True
                     elif sample:
-                        raise Uncertain("未找到底部技能图标，请检查工具栏是否被遮挡")
+                        raise Observe("未找到底部技能图标，请检查工具栏是否被遮挡", self.skillReady)
         if selected:
-            raise Uncertain("无法复核自动战斗设置和开关按钮，已暂停")
-        raise Uncertain("未确认技能面板的“战斗”选项卡，已暂停")
+            raise Observe("无法复核自动战斗设置和开关按钮，请保持战斗页可见", self.buttonReady)
+        raise Observe("未确认技能面板的“战斗”选项卡，请保持技能面板可见", self.tabReady)
 
     def closeBattlePanel(self, view):
         """仅在开战复核的最后一帧、持有输入锁时收起设置。下次巡检只检查，不补发。"""
@@ -597,7 +619,7 @@ class ReturnTask:
         io = self.io
         start = time.monotonic()
         previous = None if clicked else "已开启"
-        seenOn = not clicked
+        self.sawBattleOn = self.sawBattleOn or not clicked
         for index in range(12):
             if index >= 3 and time.monotonic()-start >= 6:
                 break
@@ -610,33 +632,36 @@ class ReturnTask:
                 elapsed = time.monotonic()-start
                 scene, _ = view.position()
                 if scene and scene != self.scene:
-                    raise Uncertain("确认自动战斗时地图发生变化")
+                    raise Observe("确认自动战斗时地图发生变化")
                 state = self.battleStatus(view)
                 if scene != self.scene:
                     state = "未确认"
                 if state == "已开启":
+                    self.sawBattleOn = True
                     if view.mountState() is True:
-                        raise Uncertain("自动战斗与骑乘状态冲突，请检查")
+                        raise Observe("自动战斗与骑乘状态冲突，请检查")
                     if confirming:
                         io.wait()
                         io.report("已连续确认自动战斗开启 · " + view.battleReason)
                         self.closeBattlePanel(view)
                         return True
-                    seenOn = True
             # 点击后给游戏留出响应时间。出现过“关闭自动战斗”后绝不补点。
-            if state == previous == "已关闭" and not seenOn and elapsed >= 1.5:
+            if state == previous == "已关闭" and not self.sawBattleOn and elapsed >= 1.5:
                 return False
             previous = state
-        raise Uncertain("未连续确认“关闭自动战斗”按钮，已暂停，避免误关战斗")
+        raise Observe("未连续确认“关闭自动战斗”按钮，请保持战斗页可见")
 
     def startBattle(self):
-        if self.verifyBattle(self.openBattle()):
+        if self.verifyBattle(self.openBattle(retry=self.battleClicks > 0)):
             return
+        if self.battleClicks >= 2:
+            raise Observe("重试后自动战斗仍为关闭，请手动开启并保持战斗页可见")
+        self.pending = "button"
         self.io.report("连续检测到自动战斗关闭，复核位置与坐骑后重试")
         if not self.changeMount(False, self.scene, self.target):
-            raise Uncertain("重试开战前无法确认步行，已暂停")
+            raise Observe("重试开战前无法确认步行")
         if not self.verifyBattle(self.openBattle(retry=True)):
-            raise Uncertain("重试后自动战斗仍为关闭，已暂停")
+            raise Observe("重试后自动战斗仍为关闭，请手动开启并保持战斗页可见")
 
     def closeArrivalPanel(self):
         """到点下马后再收起寻路面板，不在行走中发送 ESC。"""
@@ -645,12 +670,13 @@ class ReturnTask:
         with io.exclusive():
             view = self.see(front=io.foreground, beforeInput=True)
             if view.position() != expected:
-                raise Uncertain("收起寻路面板前无法确认目标位置")
+                raise Observe("收起寻路面板前无法确认目标位置")
             if not view.panel():
                 return
             if view.travelBlocked():
-                raise Uncertain(f"{blockReason(view)}，已暂停关闭寻路面板")
+                raise Observe(f"{blockReason(view)}，暂不关闭寻路面板")
             io.key("ESC")
+            self.pending = "panel"
             io.report("已发送 ESC 收起自动寻路面板，等待复核")
 
         closed = 0
@@ -658,29 +684,36 @@ class ReturnTask:
             io.wait(0.3)
             view = self.see()
             if view.position() != expected:
-                raise Uncertain("复核寻路面板时目标位置已变化或未确认")
+                raise Observe("复核寻路面板时目标位置已变化或未确认")
             closed = 0 if view.panel() else closed + 1
             if closed >= 2:
+                self.pending = None
                 io.report("已连续确认自动寻路面板关闭")
                 return
-        raise Uncertain("自动寻路面板仍未确认关闭，请手动收起后重试，未执行开战操作")
+        raise Observe("自动寻路面板仍未确认关闭，请手动收起，未执行开战操作")
 
     def finish(self):
         io = self.io
+        self.arriving = True
         actions = self.role["actions"]
         if not self.changeMount(False, self.scene, self.target):
-            raise Uncertain("无法确认到点下马，已暂停剩余动作")
+            hint = "请确认已步行" if self.pending == "dismount" else "等待坐骑图标稳定"
+            raise Observe(f"无法确认到点下马，{hint}")
+        if self.pending == "dismount":
+            self.pending = None
         self.closeArrivalPanel()
         summon = actions["summon"]
         if summon["enabled"] and not self.restoringBattle:
             with io.exclusive():
                 if self.see(front=io.foreground, beforeInput=True).position() != (self.scene, self.target):
-                    raise Uncertain("角色位置有变化，已取消剩余动作")
+                    raise Observe("召宠前角色位置有变化")
                 io.report("召唤宠物 · " + summon["key"])
                 io.key(summon["key"])
+                self.restoringBattle = True
             io.wait(0.8)
         self.checkBattleClose = False
         self.startBattle()
+        self.resetArrival()
         io.report("已到达目标，回点完成，继续监测")
         self.lastMonitor = None
         self.updateMonitor(self.scene, "已开启")
@@ -715,7 +748,7 @@ class ReturnTask:
             self.completed = False
             if self.role["revive"]:
                 raise RestartRoute("复核战斗时死亡")
-            raise Uncertain("复核战斗时死亡，未开启死亡后立即起身，请手动处理")
+            raise Observe("复核战斗时死亡，未开启死亡后立即起身，请手动起身")
         if (check.position() != (self.scene, xy)
                 or self.battleStatus(check) != "已关闭"):
             io.report("未连续确认原地关闭自动战斗，继续监测")
@@ -726,7 +759,8 @@ class ReturnTask:
         self.restoringBattle = True
 
     def revive(self):
-        self.completed = self.restoringBattle = False
+        self.resetArrival()
+        self.completed = False
         self.setPhase("reviving")
         self.transition("死亡后起身", lambda v: v.revive(),
                         lambda v: v.position()[0] == "地府" and not v.revive(), 8)
@@ -745,7 +779,8 @@ class ReturnTask:
             else:
                 self.watchTravel(world=scene != self.scene)
             return self.see()
-        if fresh.travelBlocked() and not (scene == "地府" and fresh.dali()):
+        if (fresh.travelBlocked() and not (scene == "地府" and fresh.dali())
+                and not (scene not in ("地府", self.scene) and fresh.confirm(self.scene))):
             raise RouteFailure("恢复时仍有控制、战斗或弹窗，暂不操作")
         return fresh
 
@@ -755,8 +790,10 @@ class ReturnTask:
         self.riding = None
         view = self.see()
         if view.revive():
-            self.completed = self.restoringBattle = False
+            self.completed = False
+            self.resetArrival()
             if not self.role["revive"]:
+                self.waitingRevive = True
                 self.setPhase("waitingRevive")
                 io.report("未开启死亡后立即起身，等待手动起身")
                 return
@@ -795,7 +832,7 @@ class ReturnTask:
         else:
             io.report(f"世界地图已展开，复核后继续前往{self.scene} {self.target}")
         if scene != self.scene:
-            self.restoringBattle = False
+            self.resetArrival()
             self.goToMap(scene)
             scene, xy = self.see().position()
         if (scene, xy) == (self.scene, self.target):
@@ -805,13 +842,114 @@ class ReturnTask:
             self.navigate()
         self.finish()
         self.completed = True
-        self.restoringBattle = False
 
-    def cycle(self):
+    def resetArrival(self):
+        self.arriving = False
+        self.pending = None
+        self.restoringBattle = False
+        self.battleClicks = 0
+        self.sawBattleOn = False
+
+    def recoverySample(self, view, issue):
+        """只读判断恢复条件。返回可比较的证据，不保存任何可供点击的旧位置。"""
+        if isinstance(issue, FocusLost) and not issue.ready(view):
+            return None
+        if view.systemOptions():
+            raise Observe("请手动关闭系统选项菜单")
+        if view.revive():
+            if not self.role["revive"]:
+                self.waitingRevive = True
+                raise Observe("角色已死亡，未开启死亡后立即起身，请手动起身")
+            return ("死亡",)
+        scene, xy = view.position()
+        if self.waitingRevive:
+            return ("已起身", scene) if scene else None
+        if not scene:
+            if not self.arriving and (view.confirm(self.scene) or view.sceneLayout(self.scene)
+                                      or view.worldTarget(self.scene)):
+                return ("地图面板",) if not issue.ready or issue.ready(view) else None
+            return None
+        if (self.arriving or self.completed) and scene != self.scene:
+            return ("换图", scene)
+        if issue.ready and not isinstance(issue, FocusLost) and not issue.ready(view):
+            return None
+        if not self.arriving:
+            return ("重新定位", scene)
+
+        # 到点操作中断时，已发出的输入必须先看到结果。追怪可以移动，不能据此重复寻路。
+        mounted = view.mountState()
+        if mounted is None:
+            raise Observe(getattr(view, "mountReason", "") or "无法确认到点下马，等待坐骑图标稳定")
+        if self.pending == "dismount" and mounted:
+            return None
+        if self.pending == "panel" and view.panel():
+            return None
+        if self.pending == "verify":
+            state = self.battleStatus(view)
+            if state == "已开启":
+                self.sawBattleOn = True
+                return None if mounted else ("已开战", scene)
+            if state == "已关闭" and (self.sawBattleOn or self.battleClicks >= 2):
+                raise Observe("开战结果不稳定或已重试，请手动开启战斗并保持战斗页可见")
+            if state != "已关闭" or xy != self.target or mounted or view.travelBlocked():
+                return None
+            return ("复核开战", scene)
+        if self.pending == "tab" and not self.tabReady(view):
+            return None
+        if self.pending == "button" and not self.buttonReady(view):
+            return None
+        if xy is None or view.travelBlocked():
+            return None
+        return ("重新定位", scene, xy, mounted)
+
+    def observe(self, issue):
+        """等待时不占输入锁，不调用会关闭菜单的 see，也不切换前台。"""
+        io = self.io
+        reason = str(issue)
+        io.report(f"暂停输入，持续观察 · {reason}")
+        phase = "waitingRevive" if self.waitingRevive else "observing"
+        self.setPhase(phase, step=reason)
+        previous = None
+        while True:
+            io.wait(self.role["interval"])
+            detail = reason
+            try:
+                view = io.see(passive=True)
+                try:
+                    sample = self.recoverySample(view, issue)
+                except Observe as exc:
+                    sample = None
+                    detail = str(exc)
+                # 即使识别仍有歧义，也要检查窗口是否失效、画面是否过期。
+                io.check()
+                evidence = (sample, io.shot.bounds) if sample else None
+            except Observe as exc:
+                evidence = None
+                detail = str(exc)
+            if evidence and evidence == previous:
+                io.wait()
+                self.waitingRevive = False
+                if sample[0] in ("死亡", "已起身", "换图", "已开战"):
+                    self.resetArrival()
+                    self.completed = sample[0] == "已开战"
+                elif sample[0] == "复核开战":
+                    self.pending = "button"
+                elif self.pending in ("panel", "dismount"):
+                    self.pending = None
+                io.report("连续两帧复核通过，恢复任务 · " + sample[0])
+                if sample[0] == "已开战":
+                    self.updateMonitor(self.scene, "已开启")
+                else:
+                    self.setPhase("returning")
+                return
+            previous = evidence
+            phase = "waitingRevive" if self.waitingRevive else "observing"
+            io.progress(phase=phase, step=detail, lastCheck=datetime.now().strftime("%H:%M:%S"))
+
+    def cycle(self, recovering=False):
         """可恢复的行程失败按检查间隔持续重试。等待时不持有输入锁。"""
         io = self.io
         delay = self.role["interval"]
-        recovering = False
         while True:
             try:
                 self.routeOnce(recovering)
@@ -822,21 +960,31 @@ class ReturnTask:
             finally:
                 self.inTrip = False
             if interrupted:
-                self.restoringBattle = False
+                self.resetArrival()
                 # 已开启立即起身时，先处理出窍，再等待下一次出发。
                 if self.role["revive"] and self.see().revive():
                     try:
                         self.revive()
                     except RouteFailure as exc:
                         reason = str(exc)
-            self.setPhase("retrying")
+            self.setPhase("retrying", step=reason)
             io.report(f"{reason} · {delay} 秒后重新定位")
             io.wait(delay)
+            self.setPhase("returning", step="重新定位，复核当前画面")
             recovering = True
 
     def run(self):
         self.io.report(f"识别时限 {self.io.frameTimeout} 秒 · 检查间隔 {self.role['interval']} 秒")
+        recovering = False
         while True:
             self.io.wait()
-            self.cycle()
+            try:
+                self.cycle(recovering)
+                if self.waitingRevive:
+                    raise Observe("未开启死亡后立即起身，请手动起身")
+            except Observe as issue:
+                self.observe(issue)
+                recovering = True
+                continue
+            recovering = False
             self.io.wait(self.role["interval"])

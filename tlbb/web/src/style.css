@@ -41,6 +41,17 @@ aside>div:first-child {padding:0 5px}
 .return-status .badge {color:inherit;font-size:13px;white-space:nowrap;font-weight:650}
 .return-status > span {color:#315f58;font-size:13px;flex:1 1 160px}
 .return-status small {font-variant-numeric:tabular-nums}
+.person .badge {flex-shrink:0;white-space:nowrap}
+.person>span {flex-wrap:wrap}
+.retrying {color:#116b50}
+.observing {color:#884900}
+.halted {color:#ad2c21}
+.return-status.retrying {background:#edfbf3;border-color:#99d7b9}
+.return-status.observing {background:#fff6da;border-color:#edbd58}
+.return-status.halted {background:#fff0ee;border-color:#ea9d94}
+.return-status:is(.retrying,.observing,.halted) {border-left:5px solid currentColor}
+.return-status:is(.retrying,.observing,.halted) > span {color:inherit;font-weight:500}
+.return-status:is(.retrying,.observing,.halted) small {flex-basis:100%;color:inherit}
 .add {width:100%;background:transparent;border:1px dashed #a3bfba;margin-top:4px;color:var(--jade);height:41px}
 .hint {border-top:1px solid var(--line);margin:26px 3px;padding:17px 4px;font-size:12px;color:var(--sub);line-height:1.8}
 .hint span {font-weight:600;color:var(--jade);margin-bottom:5px}

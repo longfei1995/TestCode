@@ -55,6 +55,14 @@ class Uncertain(RuntimeError):
     """缺少依据时中止当前角色，避免在错位窗口继续操作。"""
 
 
+class Observe(Uncertain):
+    """仅回点任务可通过只读复核恢复。检查函数只接收新帧，不发送输入。"""
+
+    def __init__(self, reason="", ready=None):
+        super().__init__(reason)
+        self.ready = ready
+
+
 @dataclass(frozen=True)
 class Panel:
     xField: Box
@@ -100,9 +108,9 @@ def parseCoords(text):
     return (int(m[1]), int(m[2])) if m else None
 
 
-def unique(boxes, name):
+def unique(boxes, name, recheck=None):
     if len(boxes) > 1:
-        raise Uncertain(f"检测到多个“{name}”，无法确认唯一目标")
+        raise Observe(f"检测到多个“{name}”，无法确认唯一目标", recheck)
     return boxes[0] if boxes else None
 
 
@@ -528,7 +536,7 @@ class ReturnVision:
             for _, box in found:
                 a, b = box.point()
                 if abs(a-x)+abs(b-y) > best.w/3:
-                    raise Uncertain("检测到多个技能图标，无法确认唯一目标")
+                    raise Observe("检测到多个技能图标，无法确认唯一目标", lambda v: v.skillIcon())
             self.hits["技能图标"] = best
             return best
         return None
@@ -675,7 +683,7 @@ class ReturnVision:
             unit = title.h / 15
             area = self.search("寻路入口", Box(self.w-round(165*unit), title.y+round(135*unit),
                                                round(165*unit), round(90*unit)))
-            button = unique([b for t, b in self.words(area, 4) if normalize(t) == "自动寻路"], "自动寻路")
+            button = unique([b for t, b in self.words(area, 4) if normalize(t) == "自动寻路"], "自动寻路", lambda v: v.entry())
             if button and 2 < button.w/button.h < 5:
                 gold = cv2.inRange(self.crop(button), (0, 85, 145), (145, 255, 255))
                 if gold.mean() > 6:
@@ -754,7 +762,7 @@ class ReturnVision:
                         if not any(abs(p.xField.x-left.x) < left.w/3 and
                                    abs(p.xField.y-left.y) < left.h/2 for p in candidates):
                             candidates.append(panel)
-            panel = unique(candidates, "坐标栏")
+            panel = unique(candidates, "坐标栏", lambda v: v.panel())
             if panel:
                 self.hits.update(X=panel.xField, Y=panel.yField, 移动=panel.move)
             self.cache["panel"] = panel
@@ -774,7 +782,7 @@ class ReturnVision:
         for wide, margin in enumerate((0, max(2, names.w//16))):
             area = self.search("名称列", Box(names.x-margin, names.y-margin,
                                              names.w+2*margin, names.h+margin), bool(wide))
-            hit = unique([b for t, b in self.words(area, 3) if normalize(t) == "孟婆"], "孟婆")
+            hit = unique([b for t, b in self.words(area, 3) if normalize(t) == "孟婆"], "孟婆", lambda v: v.npc() or v.dali())
             if hit:
                 self.hits["孟婆"] = hit
                 return hit
@@ -817,7 +825,7 @@ class ReturnVision:
         self.focus = menu
         if (len(titles) != 1 or not upper or not lower
                 or any(t in ("确定", "确认", "取消", "确定取消", "确认取消") for t, _ in words)):
-            raise Uncertain("系统选项菜单不完整或有其他弹窗，已暂停操作")
+            raise Observe("系统选项菜单不完整或有其他弹窗，请关闭遮挡")
         self.hits["系统选项"] = menu
         return menu
 
@@ -838,7 +846,7 @@ class ReturnVision:
                 abs(body.point()[0]-t.point()[0]) < body.w*0.25 and
                 body.x < b.point()[0] < body.x+body.w and body.y < b.y < body.y+body.h
                 for body in bodies)]
-            pair = unique(pairs, "孟婆对话中的大理选项")
+            pair = unique(pairs, "孟婆对话中的大理选项", lambda v: v.dali())
             if pair:
                 self.hits["对话标题"], self.hits["大理选项"] = pair
                 return pair[1]
@@ -867,6 +875,9 @@ class ReturnVision:
         return None
 
     def confirm(self, scene):
+        def recheck(view):
+            return view.confirm(scene) or view.position()[0] == scene
+
         self.hits.pop("确定", None)
         for region in (kDialog, kWideDialog):
             area = self.search("切图弹窗", region, region == kWideDialog)
@@ -878,23 +889,23 @@ class ReturnVision:
             # 跨场景警告只问是否开启寻路。目的地须由同一帧的场景图标题和专用控件确认。
             prompts = [b for t, b in words if re.fullmatch(r"[你您]确认要开启跨场景自动寻路吗\??", t)]
             if not hints and prompts and self.sceneLayout(scene):
-                prompt = unique(prompts, "跨场景寻路提示")
+                prompt = unique(prompts, "跨场景寻路提示", recheck)
                 # 小窗口中两个相邻按钮可能连读。放大复读，仍须定位两份独立文字。
-                joined = unique([b for t, b in words if t in ("确定取消", "确认取消")], "跨图按钮")
+                joined = unique([b for t, b in words if t in ("确定取消", "确认取消")], "跨图按钮", recheck)
                 if joined:
                     pad = joined.h
                     row = Box(joined.x-pad, joined.y-pad, joined.w+2*pad, joined.h+2*pad)
                     words.extend((normalize(t), b) for t, b in self.words(row, 3)
                                  if normalize(t) in ("确定", "确认", "取消"))
-                cancel = unique([b for t, b in words if t == "取消"], "取消")
-                button = unique([b for t, b in words if t in kLabels["确定"]], "确定")
+                cancel = unique([b for t, b in words if t == "取消"], "取消", recheck)
+                button = unique([b for t, b in words if t in kLabels["确定"]], "确定", recheck)
                 if (button and cancel and 0 < cancel.x-button.x < 3*button.w and
                         abs(cancel.y-button.y) < button.h/2 and
                         0 < button.y-prompt.y < 6*prompt.h):
                     hints = [prompt]
             if not hints:
                 continue
-            button = unique([b for t, b in words if t in kLabels["确定"]], "确定")
+            button = unique([b for t, b in words if t in kLabels["确定"]], "确定", recheck)
             if button:
                 x, y = button.point()
                 def nearby(b):
@@ -913,14 +924,15 @@ class ReturnVision:
         if scene not in kMaps:
             return None
         words = [(normalize(t), b) for t, b in self.words(kWorld)]
-        footer = unique([b for t, b in words if "左键点击地图" in t and "跨场景寻路" in t], "跨场景寻路")
+        footer = unique([b for t, b in words if "左键点击地图" in t and "跨场景寻路" in t], "跨场景寻路",
+                        lambda v: v.sceneLayout(scene))
         if not footer:
             return None
 
         def findTitle(items):
             return unique([b for t, b in items if normalize(t) in kLabels[scene] and
                            abs(b.point()[0]-footer.point()[0]) < footer.w*0.1 and
-                           footer.y-b.y > self.h*0.4], scene + "场景图标题")
+                           footer.y-b.y > self.h*0.4], scene + "场景图标题", lambda v: v.sceneLayout(scene))
 
         title = findTitle(words)
         if not title and scene == "汗血岭":
@@ -995,7 +1007,7 @@ class ReturnVision:
                     abs(cx-x) < 0.2*w and 0.2*w < cy-y < 0.65*w and
                     cv2.contourArea(contour) > 0.35*width*height):
                 icons.append(icon)
-        return unique(icons, "雪原图标")
+        return unique(icons, "雪原图标", lambda v: v.worldTarget("雪原"))
 
     def caveIcon(self, label, scene):
         """苗人洞入口在地名下，汗血岭入口在地名右上。两者都要排除右侧圆圈。"""
@@ -1023,7 +1035,7 @@ class ReturnVision:
                     (0 if ridge else 0.05*w) < offset < 0.36*w and
                     cv2.contourArea(contour) > 0.38*width*height):
                 icons.append(icon)
-        return unique(icons, scene + "图标")
+        return unique(icons, scene + "图标", lambda v: v.worldTarget(scene))
 
     def worldTarget(self, scene, requireIcon=True):
         # 雪原可能贴近上沿，直接搜索完整地图并在整个范围内检查唯一性。
@@ -1072,7 +1084,7 @@ class ReturnVision:
                                1.2*box.w < b.y-y < 2.4*box.w for t, b in words))
                 if normal or hovered:
                     targets.append(box)
-        hit = unique(targets, scene)
+        hit = unique(targets, scene, lambda v: v.worldTarget(scene))
         if hit and scene in kMaps:
             self.hits[scene + "地名"] = hit
             icon = self.snowIcon(hit) if scene == "雪原" else self.caveIcon(hit, scene)

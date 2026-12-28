@@ -31,13 +31,13 @@ export interface GameWindow {
   height: number
 }
 export type Status = 'idle' | 'running' | 'stopping' | 'paused'
-export type ReturnPhase = 'returning' | 'monitoring' | 'reviving' | 'waitingRevive' | 'retrying'
+export type ReturnPhase = 'returning' | 'monitoring' | 'reviving' | 'waitingRevive' | 'retrying' | 'observing'
 export type States = Record<string, {
   kind: TaskKind | 'learn'
   mountIcon?: string
   status: Status
   step: string
-  phase?: ReturnPhase
+  phase?: ReturnPhase | null
   interval?: number
   lastCheck?: string | null
   battleState?: string | null
